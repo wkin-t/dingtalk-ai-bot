@@ -545,17 +545,8 @@ async def _maybe_evolve_soul(conversation_id: str, messages: list, ai_response: 
         conversation_text += f"[{role}] {_sanitize_evolution_input(str(content))}\n"
     conversation_text += f"[assistant] {ai_response[:300]}\n"
 
+    # 静态反思规则与输出格式前置，将动态 Soul 与近期对话后置以提高前缀缓存命中率
     evolution_prompt = f"""你是一个 AI 助手，刚完成了一次对话。请回顾并反思。
-
-你当前的性格设定（Soul）:
----
-{current_soul or '(还没有 Soul，这是第一次)'}
----
-
-最近的对话:
----
-{conversation_text}
----
 
 请思考：
 - 你对群里的人和对话氛围有什么新的感受？
@@ -568,7 +559,17 @@ async def _maybe_evolve_soul(conversation_id: str, messages: list, ai_response: 
 {{"changed": true, "new_soul": "完整的新 Soul。可以在开头用 1-2 句话写下你的近期感悟（帮助未来的你理解为何这样定义），然后是核心角色定义。5-12 行，第一人称，简洁有力。"}}
 
 进化要渐进——保留你认可的核心特质，只调整需要变化的部分。
-只返回 JSON，不要其他内容。"""
+只返回 JSON，不要其他内容。
+
+你当前的性格设定（Soul）:
+---
+{current_soul or '(还没有 Soul，这是第一次)'}
+---
+
+最近的对话:
+---
+{conversation_text}
+---"""
 
     result = await _ask_lightweight_model(evolution_prompt)
 
@@ -1308,16 +1309,13 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             if ENABLE_BQB:
                 schedule_bqb_index_warmup()
             soul_content = _load_soul(conversation_id) or None
+            member_context = members_prompt(dws_bundle.members, dws_bundle.members_complete)
             system_content = build_system_prompt_content(
                 group_info=group_info,
                 soul_content=soul_content,
                 enable_bqb=ENABLE_BQB,
+                member_context=member_context,
             )
-            member_context = members_prompt(dws_bundle.members, dws_bundle.members_complete)
-            if isinstance(system_content, list):
-                system_content.append({"type": "text", "text": member_context})
-            else:
-                system_content += "\n\n" + member_context
 
             messages_raw = [{"role": "system", "content": system_content}]
 
@@ -1335,13 +1333,16 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                     context_lines.append(str(history_content)[:120])
                 router_content = "[近期群聊上下文]\n" + "\n".join(context_lines) + "\n[当前用户消息]\n" + router_content
 
-            if effective_image_list:
+            # 优先使用 dws 规范时间戳与发送人，消除 2s 缓冲导致的本轮/下轮前缀时间漂移
+            if dws_bundle.current_message_timestamp:
+                current_timestamp = dws_bundle.current_message_timestamp
+            else:
                 from datetime import datetime, timezone, timedelta
                 beijing_tz = timezone(timedelta(hours=8))
                 current_timestamp = datetime.now(beijing_tz).strftime("%Y-%m-%d %H:%M:%S")
+            sender_nick = dws_bundle.current_message_sender or incoming_message.sender_nick or "User"
 
-                sender_nick = incoming_message.sender_nick or "User"
-
+            if effective_image_list:
                 user_message_content = []
                 image_labels = " ".join(([f"[显式引用图片x{quoted_img_count}，原消息来源见引用上下文]"] if quoted_img_count else []) + ([f"[本次上传图片x{user_uploaded_count}]"] if user_uploaded_count else []))
                 user_message_content.append({"type": "text", "text": f"[{current_timestamp}] {sender_nick}: {image_labels} {content}"})
@@ -1371,11 +1372,6 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
 
             else:
                 # 无图片时：先添加历史记录，再添加当前用户消息
-                from datetime import datetime, timezone, timedelta
-                beijing_tz = timezone(timedelta(hours=8))
-                current_timestamp = datetime.now(beijing_tz).strftime("%Y-%m-%d %H:%M:%S")
-
-                sender_nick = incoming_message.sender_nick or "User"
                 print(f"🔍 [调试] 构造当前消息 - sender_nick='{sender_nick}', content='{content}'")
                 text_content = f"[{current_timestamp}] {sender_nick}: {content}"
                 messages_raw.extend(formatted_history)
@@ -1723,8 +1719,11 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             from app.ai.sampling_pipeline import resolve_sampling
             final_temp, final_top_p, override_rec = resolve_sampling(session_key, temperature)
 
-            # 统一后端入口
+            # 统一后端入口：钉钉保持 conversation_id="" 以禁用 previous_response_id，
+            # 另传脱敏 cache_session_id 供 OpenAI prompt_cache_key 与 sub2api 粘性路由使用。
             from app.ai.backend import create_backend_stream
+            from app.ai.prompt_cache import build_cache_session_key
+            cache_session_id = build_cache_session_key(BOT_ID, session_key)
             stream = create_backend_stream(
                 messages,
                 target_model=target_model,
@@ -1734,6 +1733,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                 top_p=final_top_p,
                 route_slot=route_slot,
                 conversation_id=conversation_id if use_openclaw_backend else "",
+                cache_session_id=cache_session_id,
                 sender_id=incoming_message.sender_id,
                 sender_nick=sender_name,
                 image_data_list=effective_image_list or None,
@@ -2175,6 +2175,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             current_message_ids=[getattr(incoming_message, "message_id", "") or ""],
             raw_user_content="", history_messages=[],
             cutoff_at=None if resume else get_cutoff(session_key), dws_only=True,
+            use_history_cache_anchor=False,
         )
         error = bundle.corp_mismatch_error or bundle.context_error
         if error:

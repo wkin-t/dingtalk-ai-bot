@@ -21,6 +21,13 @@ from typing import Any, Collection, Sequence
 
 from app import config as cfg
 from app.ai.history_format import get_bot_source_name
+from app.ai.prompt_cache import (
+    HistoryAnchorDecision,
+    commit_history_cache_anchor,
+    get_anchor_fetch_limit,
+    reset_history_cache_anchors,
+    resolve_history_cache_anchor,
+)
 from app.card_body import restore_card_bodies, resolve_card_sender_id
 from app.dws_files import QuotedDocExtract, fetch_quoted_media_and_docs
 
@@ -207,7 +214,32 @@ _PROXY_ENV_KEYS = (
     "all_proxy",
 )
 
-_AT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@([^\s@]+)")
+_AT_STOP_CHARS = r"\s@，,。！!？?：:；;、…\"'“”‘’<>《》「」『』【】\[\]"
+_AT_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@")
+_AT_TOKEN_RE = re.compile(rf"(?<![A-Za-z0-9._%+-])@([^{_AT_STOP_CHARS}]+)")
+_AT_BOUNDARY_CHARS = frozenset(" \t\r\n@，,。！!？?：:；;、…\"'“”‘’<>《》「」『』【】[])）.")
+_AT_PUNCT_ATTACH_CHARS = frozenset("，,。！!？?：:；;、…)）]】」』》.")
+_SELF_BOT_MENTION_PATTERNS: dict[str, re.Pattern[str]] = {
+    "gemini": re.compile(
+        r"^(?:(?:小|(?:ai|google)[-_]?)?gemini(?:[-_.]?[a-z0-9]+)*"
+        r"(?:小?助手|机器人|ai助手|ai|bot)?|"
+        r"(?:小?gem|gem(?:小?助手|机器人|bot)))(?:\([^()]{1,20}\)|（[^（）]{1,20}）)?$"
+    ),
+    "anthropic": re.compile(
+        r"^(?:(?:小|(?:ai|anthropic)[-_]?)?(?:claude|anthropic)(?:[-_.]?[a-z0-9]+)*"
+        r"(?:小?助手|机器人|ai助手|ai|bot)?|"
+        r"小克(?:小?助手|机器人)?)(?:\([^()]{1,20}\)|（[^（）]{1,20}）)?$"
+    ),
+    "openai": re.compile(
+        r"^(?:(?:小|(?:ai|chat|open)[-_]?)?(?:gpt|openai)(?:[-_.]?[a-z0-9]+)*"
+        r"(?:小?助手|机器人|ai助手|ai|bot)?|"
+        r"小g(?:小?助手|机器人)?)(?:\([^()]{1,20}\)|（[^（）]{1,20}）)?$"
+    ),
+    "openclaw": re.compile(
+        r"^(?:(?:open[-_]?)?claw(?:[-_.]?[a-z0-9]+)*"
+        r"(?:小?助手|机器人|ai助手|ai|bot)?)(?:\([^()]{1,20}\)|（[^（）]{1,20}）)?$"
+    ),
+}
 
 # 历史媒体读取与显式引用分开计预算，避免文档候选挤占图片配额或无限重试。
 _MAX_EXPLICIT_QUOTE_DOCUMENTS = 2
@@ -526,6 +558,9 @@ class DwsContextBundle:
     quote_router_text: str = ""
     quote_history_prefix: str = ""
     corp_mismatch_error: str = ""
+    # 本轮触发消息在 dws 中的规范时间戳与发送人，用于对齐当前 user 消息与下轮 dws 历史前缀
+    current_message_timestamp: str = ""
+    current_message_sender: str = ""
 
 
 def _quote_has_image_resource(quote: DwsQuoteInfo) -> bool:
@@ -570,6 +605,7 @@ def reset_dws_RuntimeState_for_tests() -> None:
     _cached_identity = None
     _cached_identity_until = 0.0
     _cached_identity_marker = None
+    reset_history_cache_anchors()
 
 
 def _get_keychain_marker() -> tuple[tuple[str, int, int], ...]:
@@ -985,13 +1021,9 @@ def _is_robot_card_projection(item: dict[str, Any]) -> bool:
     return flow_status in _VALID_CARD_FLOW_STATUS
 
 
-def _extract_robot_card_markdown_media_ids(item: dict[str, Any], raw_text: str) -> list[str]:
-    """从 dws 机器人卡片正文提取独立行媒体引用，不解析代码示例或 URL。"""
-    if not _is_robot_card_projection(item) or not raw_text:
-        return []
-
-    media_limit = max(0, min(_CARD_MARKDOWN_MEDIA_LIMIT, int(cfg.DWS_MAX_QUOTE_IMAGES)))
-    if media_limit == 0:
+def _extract_markdown_media_ids_from_text(raw_text: str) -> list[str]:
+    """从卡片正文提取独立行 @l... 媒体引用（忽略围栏代码块）。"""
+    if not raw_text:
         return []
     media_ids: list[str] = []
     fence_marker = ""
@@ -1019,6 +1051,49 @@ def _extract_robot_card_markdown_media_ids(item: dict[str, Any], raw_text: str) 
                 if len(media_ids) >= _CARD_MARKDOWN_MEDIA_LIMIT:
                     break
     return media_ids
+
+
+def _extract_robot_card_markdown_media_ids(item: dict[str, Any], raw_text: str) -> list[str]:
+    """从 dws 机器人卡片正文提取独立行媒体引用，不解析代码示例或 URL。"""
+    if not _is_robot_card_projection(item) or not raw_text:
+        return []
+
+    media_limit = max(0, min(_CARD_MARKDOWN_MEDIA_LIMIT, int(cfg.DWS_MAX_QUOTE_IMAGES)))
+    if media_limit == 0:
+        return []
+    return _extract_markdown_media_ids_from_text(raw_text)
+
+
+def _prune_superseded_card_markdown_resources(
+    original_raw_text: str,
+    restored_text: str,
+    resources: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """当 card_body 恢复出规范正文（如 [[bqb:...]]）时，移除仅来自渲染态卡片 Markdown 的表情包图片资源。
+
+    说明：AI 生图/改图回复不写入 card_body（card_body_draft=None），不会进入此分支；
+    因此生图卡片仍保持历史回读，而普通回复里的 BQB 表情包不再被重复下载为视觉图片并挤占历史图预算。
+    """
+    if not resources or not original_raw_text:
+        return list(resources)
+    original_md_ids = set(_extract_markdown_media_ids_from_text(original_raw_text))
+    if not original_md_ids:
+        return list(resources)
+    kept: list[dict[str, Any]] = []
+    for res in resources:
+        if not isinstance(res, dict):
+            continue
+        res_id = str(res.get("resourceId") or "").strip()
+        is_card_md_image = (
+            res_id in original_md_ids
+            and not res.get("forwardedResource")
+            and str(res.get("resourceType") or "").strip().lower() == "image"
+            and str(res.get("resourceIdType") or "").strip() == "mediaId"
+        )
+        if is_card_md_image and res_id not in restored_text:
+            continue
+        kept.append(res)
+    return kept
 
 
 def _resource_dedup_key(resource: dict[str, Any]) -> tuple[str, str]:
@@ -1340,6 +1415,7 @@ def extract_clean_dws_item(item: dict[str, Any]) -> dict[str, Any] | None:
         item.get("senderId") or item.get("senderUserId") or item.get("senderStaffId") or ""
     ).strip()
     sender_type = str(item.get("senderType") or "").strip().lower()
+    send_type = str(item.get("sendType") or "").strip().lower()
     message_type = str(
         item.get("messageType") or item.get("msgType") or item.get("contentType") or ""
     ).strip()
@@ -1404,6 +1480,7 @@ def extract_clean_dws_item(item: dict[str, Any]) -> dict[str, Any] | None:
         "sender": sender,
         "sender_id": sender_id,
         "sender_type": sender_type,
+        "send_type": send_type,
         "message_type": message_type,
         "timestamp": timestamp,
         "raw_text": raw_text,
@@ -1573,31 +1650,157 @@ def _normalize_for_dedup(text: str) -> str:
     return s.lower()
 
 
+def _trim_unmatched_closing_chars(token: str) -> str:
+    """按成对括号截断并剥离句末点号，避免把正文里的闭合括号及后续文本吞进 @提及词。"""
+    paren_depth = 0
+    cn_paren_depth = 0
+    cut = len(token)
+    for idx, ch in enumerate(token):
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            if paren_depth == 0:
+                cut = idx
+                break
+            paren_depth -= 1
+        elif ch == "（":
+            cn_paren_depth += 1
+        elif ch == "）":
+            if cn_paren_depth == 0:
+                cut = idx
+                break
+            cn_paren_depth -= 1
+    return token[:cut].rstrip(".")
+
+
+def _extract_at_mentions(text: str) -> list[str]:
+    mentions: list[str] = []
+    for m in _AT_TOKEN_RE.finditer(text or ""):
+        cleaned = _trim_unmatched_closing_chars(m.group(1))
+        if cleaned:
+            mentions.append(cleaned)
+    return mentions
+
+
+def _explicit_self_bot_names(*, bot_id: str = "", bot_name: str = "") -> tuple[str, ...]:
+    cfg_bid = str(cfg.BOT_ID or "").strip().lower()
+    bid = (bot_id or cfg_bid).strip().lower()
+    names = {str(bot_name or "").strip()}
+    if not bot_id or bid == cfg_bid:
+        names.add(str(cfg.get_bot_display_name() or "").strip())
+    names.discard("")
+    return tuple(sorted(names, key=len, reverse=True))
+
+
 def _is_self_bot_mention_name(mention_name: str, *, bot_id: str = "", bot_name: str = "") -> bool:
     """判断 @提及词是否指向当前容器自身的机器人（保留对人类同事或其他机器人的 @提及）。"""
-    cleaned = mention_name.strip().rstrip("，,。！!？?：:；;)")
+    cleaned = _trim_unmatched_closing_chars(
+        mention_name.strip().rstrip("，,。！!？?：:；;、…")
+    )
     if not cleaned:
         return False
     lower = cleaned.lower()
 
-    explicit_names = {
-        str(bot_name or "").strip().lower(),
-        str(cfg.get_bot_display_name() or "").strip().lower(),
-    }
-    explicit_names.discard("")
-    if lower in explicit_names:
+    explicit_lower = {name.lower() for name in _explicit_self_bot_names(bot_id=bot_id, bot_name=bot_name)}
+    if lower in explicit_lower:
         return True
 
     bid = (bot_id or cfg.BOT_ID or "").strip().lower()
-    if bid == "gemini":
-        return lower == "gem" or lower.startswith("gemini") or ("gemini" in lower and ("助手" in lower or "机器人" in lower or "bot" in lower))
-    if bid in {"anthropic", "openrouter"}:
-        return lower in {"小克", "小克助手"} or "claude" in lower
-    if bid == "openai":
-        return lower in {"小g", "小g助手"} or "gpt" in lower or "openai" in lower
-    if bid == "openclaw":
-        return "claw" in lower
-    return False
+    if bid in {"anthropic", "openrouter", "claude"}:
+        pattern = _SELF_BOT_MENTION_PATTERNS["anthropic"]
+    else:
+        pattern = _SELF_BOT_MENTION_PATTERNS.get(bid)
+    return bool(pattern and pattern.fullmatch(lower))
+
+
+def strip_self_bot_mentions(
+    text: str,
+    *,
+    bot_id: str = "",
+    bot_name: str = "",
+    preserve_if_empty: bool = True,
+) -> str:
+    """剥离文本中指向当前机器人的 @提及，保留 @人类同事 / @其他机器人、标点与正文缩进。
+
+    preserve_if_empty=True 时，若整条消息仅包含 @当前机器人（剥离后为空），
+    回退保留原文，避免纯 @机器人 历史消息被静默丢弃。
+    """
+    raw = str(text or "")
+    if not raw or "@" not in raw:
+        return raw
+
+    explicit_lower = tuple(
+        (name, name.lower())
+        for name in _explicit_self_bot_names(bot_id=bot_id, bot_name=bot_name)
+    )
+
+    changed = False
+    buf = ""
+    last_end = 0
+    pos = 0
+    raw_len = len(raw)
+
+    while pos < raw_len:
+        at_match = _AT_PREFIX_RE.search(raw, pos)
+        if at_match is None:
+            break
+        at_start = at_match.start()
+        name_start = at_match.end()
+        mention_end = -1
+
+        # 优先精确匹配显式机器人名称（支持含空格的 BOT_NAME，如 "Gemini Bot"）
+        for orig_name, low_name in explicit_lower:
+            cand_end = name_start + len(orig_name)
+            if cand_end <= raw_len and raw[name_start:cand_end].lower() == low_name:
+                if cand_end == raw_len or raw[cand_end] in _AT_BOUNDARY_CHARS:
+                    mention_end = cand_end
+                    break
+
+        if mention_end < 0:
+            tok_match = _AT_TOKEN_RE.match(raw, at_start)
+            if tok_match is not None:
+                trimmed = _trim_unmatched_closing_chars(tok_match.group(1))
+                if trimmed and _is_self_bot_mention_name(trimmed, bot_id=bot_id, bot_name=bot_name):
+                    mention_end = name_start + len(trimmed)
+
+        if mention_end < 0:
+            pos = name_start
+            continue
+
+        end = mention_end
+        while end < raw_len and raw[end] in (" ", "\t"):
+            end += 1
+        trail = raw[mention_end:end]
+
+        changed = True
+        buf += raw[last_end:at_start]
+        next_char = raw[end] if end < raw_len else ""
+        at_line_end = (not next_char) or next_char in ("\r", "\n")
+
+        if at_line_end:
+            buf = buf.rstrip(" \t")
+        elif next_char in _AT_PUNCT_ATTACH_CHARS and not trail:
+            buf = buf.rstrip(" \t")
+        elif buf.endswith((" ", "\t")):
+            line_prefix = buf.rsplit("\n", 1)[-1]
+            if line_prefix.strip(" \t") == "":
+                buf = buf[: len(buf) - len(line_prefix)]
+            else:
+                buf = buf.rstrip(" \t") + " "
+        elif buf and not buf.endswith(("\n", "\r")) and trail:
+            buf += " "
+
+        last_end = end
+        pos = end
+
+    if not changed:
+        return raw
+
+    buf += raw[last_end:]
+    cleaned = buf.strip()
+    if cleaned:
+        return cleaned
+    return raw.strip() if preserve_if_empty else ""
 
 
 def restore_at_mentions_from_dws_text(
@@ -1612,21 +1815,28 @@ def restore_at_mentions_from_dws_text(
     if not raw_dws or "@" not in raw_dws:
         return stream_text
 
-    stream_mentions = {m.group(1) for m in _AT_TOKEN_RE.finditer(stream_text or "")}
-    dws_mentions = [m.group(1) for m in _AT_TOKEN_RE.finditer(raw_dws)]
+    dws_mentions = _extract_at_mentions(raw_dws)
     if not dws_mentions:
         return stream_text
 
-    def _replace_at(match: re.Match[str]) -> str:
-        name = match.group(1)
-        if _is_self_bot_mention_name(name, bot_id=bot_id, bot_name=bot_name):
-            return ""
-        return match.group(0)
-
-    cleaned = _AT_TOKEN_RE.sub(_replace_at, raw_dws)
-    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
-    remaining_mentions = {m.group(1) for m in _AT_TOKEN_RE.finditer(cleaned)}
+    stream_mentions = set(_extract_at_mentions(stream_text or ""))
+    cleaned = strip_self_bot_mentions(
+        raw_dws,
+        bot_id=bot_id,
+        bot_name=bot_name,
+        preserve_if_empty=False,
+    )
+    remaining_mentions = set(_extract_at_mentions(cleaned))
     if remaining_mentions - stream_mentions:
+        return cleaned
+    # 群聊中段 @当前机器人 时，Stream 直接移除提及词可能留下双空格或标点前空格；
+    # 若仅存在空白差异且确实剥离了 @当前机器人，统一规范化以保证跨轮前缀逐字节一致。
+    if (
+        cleaned
+        and cleaned != raw_dws
+        and cleaned != stream_text
+        and re.sub(r"\s+", "", cleaned) == re.sub(r"\s+", "", stream_text or "")
+    ):
         return cleaned
     return stream_text
 
@@ -2006,7 +2216,14 @@ async def _restore_readable_card_quotes(quotes: list[DwsQuoteInfo], corp_id: str
     ]
     completed = await restore_card_bodies(items, corp_id=corp_id, conversation_id=conversation_id)
     for quote, item in zip(quotes, completed):
-        quote.text = item["display_text"]
+        original_text = quote.text
+        if item["display_text"] != original_text:
+            quote.text = item["display_text"]
+            quote.resources = _prune_superseded_card_markdown_resources(
+                original_text,
+                item["display_text"],
+                quote.resources,
+            )
 
 
 def _enrich_quote_from_history(
@@ -2475,6 +2692,7 @@ async def fetch_dws_context_bundle(
     quote_before: int | None = None,
     quote_after: int | None = None,
     dws_only: bool = False,
+    use_history_cache_anchor: bool = True,
 ) -> DwsContextBundle:
     """读取 dws 会话、还原 @提及，并解析引用、图片和文档。
 
@@ -2486,8 +2704,21 @@ async def fetch_dws_context_bundle(
     after_val = quote_after if quote_after is not None else cfg.DWS_QUOTE_CONTEXT_AFTER
     if dws_only:
         history_messages = []
-        # dws 窗口必须覆盖本 bot 的历史预算，并给当前触发消息留出去重余量。
-        limit_val = min(100, max(limit_val, cfg.MAX_HISTORY_LENGTH + len(current_message_ids)))
+        # dws 窗口必须覆盖本 bot 的历史预算，并给当前触发消息留出去重余量；
+        # 命中历史缓存锚点时自动扩窗覆盖迟滞步长，保持前缀稳定。
+        if use_history_cache_anchor and cfg.ENABLE_HISTORY_CACHE_ANCHOR:
+            limit_val = get_anchor_fetch_limit(
+                bot_id=cfg.BOT_ID,
+                conversation_id=conversation_id,
+                cutoff_at=cutoff_at,
+                max_history_length=cfg.MAX_HISTORY_LENGTH,
+                base_limit=limit_val,
+                current_count=len(current_message_ids),
+                stride=cfg.HISTORY_CACHE_ANCHOR_STRIDE,
+                ttl_seconds=cfg.HISTORY_CACHE_ANCHOR_TTL_SECONDS,
+            )
+        else:
+            limit_val = min(100, max(limit_val, cfg.MAX_HISTORY_LENGTH + len(current_message_ids)))
 
     # 1. 提取钉钉 Stream 自带的引用线索（支持 2s 窗口多条引用独立保存）与机器人归属企业 CorpId
     quotes: list[DwsQuoteInfo] = []
@@ -2651,6 +2882,15 @@ async def fetch_dws_context_bundle(
         raw_user_content=raw_user_content,
     )
     effective_user_content = restored_user_content or raw_user_content
+    current_message_timestamp = ""
+    current_message_sender = ""
+    for matched_item in reversed(matched_incoming_items):
+        if not current_message_timestamp and matched_item.get("timestamp"):
+            current_message_timestamp = str(matched_item["timestamp"]).strip()
+        if not current_message_sender and matched_item.get("sender"):
+            current_message_sender = str(matched_item["sender"]).strip()
+        if current_message_timestamp and current_message_sender:
+            break
 
     # 3.5 补全每条被引用消息的完整正文、时间戳与媒体/文件资源元数据
     if cfg.ENABLE_DWS_QUOTE_CONTEXT and quotes:
@@ -2776,6 +3016,8 @@ async def fetch_dws_context_bundle(
     context_image_messages: list[dict[str, Any]] = []
     context_media = []
     history_media_entries = {}
+    restored_history_items_by_id: dict[str, dict[str, Any]] = {}
+    pending_anchor_decision: HistoryAnchorDecision | None = None
     if dws_only:
         merged_history = []
         persistable_messages = []
@@ -2789,21 +3031,55 @@ async def fetch_dws_context_bundle(
                 text = "[钉钉卡片正文不可读取]"
             if not text or item["message_type"] == "system":
                 continue
+            is_human_item = (
+                not own
+                and not item["is_bot_like"]
+                and item.get("send_type") not in {"robot", "bot", "chatbot", "system"}
+            )
+            if is_group and is_human_item and not item["has_forwarded"]:
+                text = strip_self_bot_mentions(text, bot_id=cfg.BOT_ID, bot_name=cfg.BOT_NAME)
             merged_history.append({"role": "assistant" if own else "user", "content": text,
                                    "timestamp": item["timestamp"], "sender_nick": item["sender"], "message_id": item["message_id"], "bot_id": cfg.BOT_ID if own else None})
             history_body_items.append(item)
             context_media.append(_item_to_quote_info(item))
-        merged_history = merged_history[-cfg.MAX_HISTORY_LENGTH:]
-        context_media = context_media[-cfg.MAX_HISTORY_LENGTH:]
-        history_body_items = history_body_items[-cfg.MAX_HISTORY_LENGTH:]
+        if use_history_cache_anchor and cfg.ENABLE_HISTORY_CACHE_ANCHOR:
+            pending_anchor_decision = resolve_history_cache_anchor(
+                merged_history,
+                bot_id=cfg.BOT_ID,
+                conversation_id=conversation_id,
+                cutoff_at=cutoff_at,
+                max_history_length=cfg.MAX_HISTORY_LENGTH,
+                stride=cfg.HISTORY_CACHE_ANCHOR_STRIDE,
+                ttl_seconds=cfg.HISTORY_CACHE_ANCHOR_TTL_SECONDS,
+            )
+            start_idx = pending_anchor_decision.start_idx
+            merged_history = merged_history[start_idx:]
+            context_media = context_media[start_idx:]
+            history_body_items = history_body_items[start_idx:]
+        else:
+            merged_history = merged_history[-cfg.MAX_HISTORY_LENGTH:]
+            context_media = context_media[-cfg.MAX_HISTORY_LENGTH:]
+            history_body_items = history_body_items[-cfg.MAX_HISTORY_LENGTH:]
         if verified_corp_id and history_body_items:
             completed = await restore_card_bodies(
                 history_body_items, corp_id=verified_corp_id, conversation_id=conversation_id,
             )
             for message, quote, original, item in zip(merged_history, context_media, history_body_items, completed):
                 if item["display_text"] != original["display_text"]:
+                    original_source = original.get("raw_text") or original.get("display_text", "")
+                    pruned_resources = _prune_superseded_card_markdown_resources(
+                        original_source,
+                        item["display_text"],
+                        quote.resources,
+                    )
                     message["content"] = item["display_text"]
                     quote.text = item["display_text"]
+                    quote.resources = pruned_resources
+                    mid = item.get("message_id")
+                    if mid:
+                        restored_copy = dict(item)
+                        restored_copy["resources"] = list(pruned_resources)
+                        restored_history_items_by_id[mid] = restored_copy
         history_media_entries = {q.message_id: message for q, message in zip(context_media, merged_history)}
 
     # 5. 若存在引用消息（含单聊与群聊），提取前后邻居上下文、只读图片字节与只读文档正文
@@ -2921,8 +3197,32 @@ async def fetch_dws_context_bundle(
             )
             if dws_only and verified_corp_id and selected_neighbor_ids:
                 selected_items = [item for item in neighbor_source_items if item["message_id"] in selected_neighbor_ids]
-                completed = await restore_card_bodies(selected_items, corp_id=verified_corp_id, conversation_id=conversation_id)
-                completed_by_id = {item["message_id"]: item for item in completed}
+                completed_by_id: dict[str, dict[str, Any]] = {}
+                need_restore: list[dict[str, Any]] = []
+                for item in selected_items:
+                    mid = item["message_id"]
+                    cached_restored = restored_history_items_by_id.get(mid)
+                    if cached_restored is not None:
+                        completed_by_id[mid] = cached_restored
+                    else:
+                        need_restore.append(item)
+                if need_restore:
+                    completed = await restore_card_bodies(
+                        need_restore, corp_id=verified_corp_id, conversation_id=conversation_id
+                    )
+                    original_by_id = {item["message_id"]: item for item in need_restore}
+                    for item in completed:
+                        mid = item["message_id"]
+                        original = original_by_id.get(mid)
+                        if original is not None and item["display_text"] != original["display_text"]:
+                            original_source = original.get("raw_text") or original.get("display_text", "")
+                            item = dict(item)
+                            item["resources"] = _prune_superseded_card_markdown_resources(
+                                original_source,
+                                item["display_text"],
+                                item.get("resources") or [],
+                            )
+                        completed_by_id[mid] = item
                 neighbor_source_items = [completed_by_id.get(item["message_id"], item) for item in neighbor_source_items]
                 n_lines = _build_quote_neighbor_lines(
                     neighbor_items=neighbor_source_items, history_messages=history_messages, quote=q,
@@ -3009,7 +3309,6 @@ async def fetch_dws_context_bundle(
             supplements: list[str] = []
             images = list(context_media_result.images[:remaining_images])
             if images:
-                first = len(context_images) + 1
                 context_images.extend(images)
                 remaining_images -= len(images)
                 if q.message_id in history_media_entries:
@@ -3031,9 +3330,10 @@ async def fetch_dws_context_bundle(
                             "images": images,
                         }
                     )
+                # 不使用随当前窗口浮动的 1..N 序号，避免新增图片时改写更早历史消息的缓存前缀
                 supplements.append(
                     (
-                        f"[历史图片{first}，{q.create_time}，发送人 {q.sender}] "
+                        f"[历史图片，{q.create_time}，发送人 {q.sender}] "
                         + (
                             "原图附在本条历史消息中。"
                             if q.message_id in history_media_entries
@@ -3074,6 +3374,15 @@ async def fetch_dws_context_bundle(
         member_payload = await run_dws_readonly_json(["chat", "+chat-members-list", "--conversation-id", conversation_id, "--member-types", "user", "--page-limit", "5", "-f", "json"])
         members, members_complete = parse_members(member_payload)
 
+    if pending_anchor_decision is not None:
+        commit_history_cache_anchor(pending_anchor_decision)
+        if merged_history:
+            print(
+                f"⚓ [CacheAnchor] {'命中' if pending_anchor_decision.anchor_hit else '重建'} | "
+                f"window={len(merged_history)}/{cfg.MAX_HISTORY_LENGTH}, "
+                f"first={merged_history[0].get('timestamp') or '?'}"
+            )
+
     return DwsContextBundle(
         dws_available=dws_available,
         corp_id=verified_corp_id,
@@ -3092,4 +3401,6 @@ async def fetch_dws_context_bundle(
         quote_prompt_block=quote_prompt_block,
         quote_router_text=quote_router_text,
         quote_history_prefix=quote_history_prefix,
+        current_message_timestamp=current_message_timestamp,
+        current_message_sender=current_message_sender,
     )

@@ -11,7 +11,10 @@ import re
 from typing import List, Dict, Any, Optional, AsyncGenerator
 from google import genai
 from google.genai import types
+from app import config as app_config
 from app import gemini_sse_patch
+from app.ai.prompt_cache import build_cache_session_key
+
 gemini_sse_patch.apply()
 from app.ai.router import ROUTER_IMAGE_GEN_FALSE_HINT
 from app.ai.thinking_policy import (
@@ -208,12 +211,16 @@ async def warn_stale_circuit_without_fallback() -> None:
 
 def call_gemini_sync(active_client: genai.Client, model: str, prompt: str) -> str:
     """执行一次同步 Gemini provider 调用，不包含熔断或 fallback 副作用。"""
+    simple_cache_key = build_cache_session_key(app_config.BOT_ID, "simple", purpose="simple")
     response = active_client.models.generate_content(
         model=model,
         contents=[types.Content(role="user", parts=[types.Part.from_text(text=prompt)])],
         # 不设 max_output_tokens：Soul 进化用的是思考模型，思考约 800~950 token 计入输出上限，
         # 设 500 时实测 4 次 0 次能产出有效 JSON（思考吃掉约 478，只剩十几个 token 输出）
-        config=types.GenerateContentConfig(temperature=0.7),
+        config=types.GenerateContentConfig(
+            temperature=0.7,
+            http_options=types.HttpOptions(headers={"X-Session-Id": simple_cache_key}),
+        ),
     )
     return response.text or ""
 
@@ -245,16 +252,9 @@ async def analyze_complexity_with_model(content: str, has_images: bool = False, 
     print(f"🔍 [预分析] 函数被调用，内容: {content[:50]}...")
     print(f"🔍 [预分析] has_images={has_images}")
 
-    # 构造分析提示
-    soul_instruction = ""
-    if soul_text:
-        soul_instruction = f"你的性格设定: {soul_text[:100]}\n   请让思考短语符合这个性格。\n   "
-
     capability_hint = thinking_capabilities_prompt("gemini", route_models)
-    analysis_prompt = f"""分析用户问题，返回 JSON 路由建议。
-
-问题: {content[:300]}
-有图片: {"是" if has_images else "否"}
+    # 全部静态规则与模型能力表放入 system_instruction，仅动态问题/图片/Soul 放 contents，提升隐式前缀缓存命中率
+    router_system_instruction = f"""分析用户问题，返回 JSON 路由建议。
 
 选择规则:
 1. model:
@@ -282,7 +282,7 @@ async def analyze_complexity_with_model(content: str, has_images: bool = False, 
 
 5. thinking_text:
    - 一句简短的思考状态（10字以内，不用emoji），要和问题内容相关，风格符合你的性格
-   - {soul_instruction}例如: 代码问题→"正在编译思路中", 数学问题→"开始推演计算", 闲聊→"让我想想"
+   - 例如: 代码问题→"正在编译思路中", 数学问题→"开始推演计算", 闲聊→"让我想想"
    - 要有个性、不重复
 
 6. need_image_gen:
@@ -310,11 +310,20 @@ async def analyze_complexity_with_model(content: str, has_images: bool = False, 
 只返回JSON:
 {{"model":"{route_models['fast']}","route_slot":"fast","thinking_level":"low","need_search":false,"temperature":"balanced","need_image_gen":false,"need_image_edit":false,"reason":"简短原因","thinking_text":"正在思考"}}"""
 
+    soul_section = f"你的性格设定: {soul_text[:100]}\n请让 thinking_text 符合这个性格。\n\n" if soul_text else ""
+    analysis_user_prompt = f"""{soul_section}问题: {content[:300]}
+有图片: {"是" if has_images else "否"}"""
+    router_cache_key = build_cache_session_key(app_config.BOT_ID, "router", purpose="router")
+
     async def _collect_analysis(active_client: genai.Client, model: str) -> str:
         """收集完整预分析流；任意 provider iterator 异常都回给 fallback 边界。"""
         raw_parts = []
         try:
-            analysis_config = types.GenerateContentConfig(temperature=0.1)
+            analysis_config = types.GenerateContentConfig(
+                temperature=0.1,
+                system_instruction=router_system_instruction,
+                http_options=types.HttpOptions(headers={"X-Session-Id": router_cache_key}),
+            )
             if any(family in model.lower() for family in ("gemini-3", "gemini-4", "thinking")):
                 analysis_config.thinking_config = types.ThinkingConfig(
                     thinking_level=supported_thinking_levels(model, "gemini")[0],
@@ -322,7 +331,7 @@ async def analyze_complexity_with_model(content: str, has_images: bool = False, 
                 )
             response = await active_client.aio.models.generate_content_stream(
                 model=model,
-                contents=[types.Content(role="user", parts=[types.Part.from_text(text=analysis_prompt)])],
+                contents=[types.Content(role="user", parts=[types.Part.from_text(text=analysis_user_prompt)])],
                 # 不设 max_output_tokens：思考模型的思考 token 计入输出上限，
                 # 设 300 时实测 10 次里 9 次被思考吃光、JSON 被截断，路由静默降级
                 config=analysis_config,
@@ -511,6 +520,7 @@ async def call_gemini_stream(
     temperature: float = 0.7,
     top_p: Optional[float] = None,
     route_slot: Optional[str] = None,
+    cache_session_id: str = "",
     enable_image_tools: bool = False,
     image_tool_inputs=None,
 ) -> AsyncGenerator[Dict[str, str], None]:
@@ -591,7 +601,24 @@ async def call_gemini_stream(
         }
         if image_session is not None:
             config_kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(disable=True)
-            config_kwargs["system_instruction"] = (system_instruction or "") + "\nYou can actually generate and edit images using the provided functions. Use them when requested; do not claim image tools are unavailable. Editable images are current uploads or explicit quotes only. After success the application displays real images in the same card; never invent image URLs."
+            # 静态图片工具说明前置在 system_instruction 开头（位于每日变动的 ## 时间 之前），避免跨日破坏稳定前缀
+            image_tool_notice = (
+                "You can actually generate and edit images using the provided functions. "
+                "Use them when requested; do not claim image tools are unavailable. "
+                "Editable images are current uploads or explicit quotes only. "
+                "After success the application displays real images in the same card; never invent image URLs."
+            )
+            config_kwargs["system_instruction"] = (
+                f"{image_tool_notice}\n\n{system_instruction}"
+                if system_instruction
+                else image_tool_notice
+            )
+
+        effective_cache_key = build_cache_session_key(app_config.BOT_ID, cache_session_id) if cache_session_id else ""
+        if effective_cache_key:
+            config_kwargs["http_options"] = types.HttpOptions(
+                headers={"X-Session-Id": effective_cache_key}
+            )
 
         # 应用 per-provider clamp（Gemini 限 [0, 2.0]）
         from app.ai.sampling_clamp import clamp_temperature

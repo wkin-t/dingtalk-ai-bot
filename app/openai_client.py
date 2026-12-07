@@ -22,6 +22,10 @@ from app.config import (
     get_route_key,
 )
 from app import config as app_config
+from app.ai.prompt_cache import (
+    attach_history_cache_breakpoint,
+    build_cache_session_key,
+)
 from app.ai.router import ROUTER_IMAGE_GEN_FALSE_HINT
 from app.ai.thinking_policy import (
     normalize_thinking_level,
@@ -517,11 +521,17 @@ async def _stream_via_claude_bridge(
     top_p: Optional[float],
     thinking_level: str,
     start_time: float,
+    cache_session_id: str = "",
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Claude function-tool → 专用 Gemini 搜索 → Claude continuation。"""
     full_instructions, full_input_items = _split_messages_for_responses(
         messages, config["supports_vision"], supports_store=False
     )
+    if app_config.ENABLE_CACHE_BLOCKS:
+        full_input_items = attach_history_cache_breakpoint(
+            full_input_items, responses_format=True
+        )
+    effective_cache_key = build_cache_session_key(app_config.BOT_ID, cache_session_id) if cache_session_id else ""
 
     def _kwargs(items: List[Dict[str, Any]], with_tool: bool) -> Dict[str, Any]:
         request: Dict[str, Any] = {
@@ -532,6 +542,8 @@ async def _stream_via_claude_bridge(
         }
         if full_instructions:
             request["instructions"] = full_instructions
+        if effective_cache_key:
+            request["extra_headers"] = {"X-Session-Id": effective_cache_key}
         model_base = model_name.split("/")[-1]
         if not (config["supports_reasoning"] or any(
             model_base.startswith(prefix) for prefix in ("gpt-5", "o1", "o3", "o4")
@@ -744,6 +756,8 @@ async def _stream_via_claude_bridge(
             yield {"error": BRIDGE_SAFE_ERROR}
             return
         latency_ms = int((time.time() - start_time) * 1000)
+        _cache_pct = round(first_state["cached_tokens"] / first_state["input_tokens"] * 100) if first_state["input_tokens"] else 0
+        print(f"💾 [Cache] OpenAI/claude-bridge | cached={first_state['cached_tokens']}/{first_state['input_tokens']} ({_cache_pct}%)")
         yield {
             "usage": {
                 "model": safe_model_name(first_state["model"]),
@@ -815,12 +829,16 @@ async def _stream_via_claude_bridge(
         return
 
     latency_ms = int((time.time() - start_time) * 1000)
+    total_input = first_state["input_tokens"] + second_state["input_tokens"]
+    total_cached = first_state["cached_tokens"] + second_state["cached_tokens"]
+    _cache_pct = round(total_cached / total_input * 100) if total_input else 0
+    print(f"💾 [Cache] OpenAI/claude-bridge | cached={total_cached}/{total_input} ({_cache_pct}%)")
     yield {
         "usage": {
             "model": safe_model_name(second_state["model"]),
-            "input_tokens": first_state["input_tokens"] + second_state["input_tokens"],
+            "input_tokens": total_input,
             "output_tokens": first_state["output_tokens"] + second_state["output_tokens"],
-            "cached_tokens": first_state["cached_tokens"] + second_state["cached_tokens"],
+            "cached_tokens": total_cached,
             "latency_ms": latency_ms,
         }
     }
@@ -867,7 +885,11 @@ def _inject_search_summary_message(
             f"{summary}"
         ),
     }
-    return [search_message, *messages]
+    # 插在已有静态 system 消息之后，避免每轮动态搜索摘要前置破坏系统提示缓存前缀
+    insert_idx = 0
+    while insert_idx < len(messages) and messages[insert_idx].get("role") == "system":
+        insert_idx += 1
+    return [*messages[:insert_idx], search_message, *messages[insert_idx:]]
 
 
 def _inject_claude_search_unavailable_notice(
@@ -1053,6 +1075,7 @@ async def call_openai_stream(
     temperature: float = 0.7,
     top_p: Optional[float] = None,
     conversation_id: str = "",
+    cache_session_id: str = "",
     enable_image_tools: bool = False,
     image_tool_inputs: Optional[List[bytes]] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
@@ -1139,6 +1162,7 @@ async def call_openai_stream(
                         top_p,
                         thinking_level,
                         start_time,
+                        cache_session_id=cache_session_id or conversation_id,
                     ):
                         yield evt
                 except asyncio.CancelledError:
@@ -1166,6 +1190,7 @@ async def call_openai_stream(
                     thinking_level,
                     start_time,
                     conversation_id=conversation_id,
+                    cache_session_id=cache_session_id,
                     enable_search=False,
                     enable_image_tools=False,
                     image_tool_inputs=None,
@@ -1198,6 +1223,7 @@ async def call_openai_stream(
             async for evt in _stream_via_chat_completions(
                 client, model_name, config, request_messages,
                 temperature, top_p, thinking_level, start_time,
+                cache_session_id=cache_session_id or conversation_id,
             ):
                 yield evt
         else:
@@ -1205,6 +1231,7 @@ async def call_openai_stream(
                 client, model_name, config, request_messages,
                 temperature, top_p, thinking_level, start_time,
                 conversation_id=conversation_id,
+                cache_session_id=cache_session_id,
                 enable_search=enable_search,
                 enable_image_tools=(
                     enable_image_tools
@@ -1235,6 +1262,7 @@ async def _stream_via_chat_completions(
     top_p: Optional[float],
     thinking_level: str,
     start_time: float,
+    cache_session_id: str = "",
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Chat Completions 路径（Gemini 上游专用）。"""
     extra_params: Dict[str, Any] = {}
@@ -1260,11 +1288,17 @@ async def _stream_via_chat_completions(
     }
     if any(_model_base.startswith(p) for p in ("gpt-", "o1", "o3", "o4", "text-")):
         create_kwargs["stream_options"] = {"include_usage": True}
+    effective_cache_key = build_cache_session_key(app_config.BOT_ID, cache_session_id) if cache_session_id else ""
+    if effective_cache_key:
+        create_kwargs["extra_headers"] = {"X-Session-Id": effective_cache_key}
+        if any(_model_base.startswith(p) for p in ("gpt-", "o1", "o3", "o4")):
+            create_kwargs["prompt_cache_key"] = effective_cache_key
     stream = await _retry_create(lambda: client.chat.completions.create(**create_kwargs))
 
     thinking_sent = False
     input_tokens = 0
     output_tokens = 0
+    cached_tokens = 0
     content_chars = 0  # 实际流出的字符数（sub2api Gemini 不带 usage，这是真实证据）
     actual_model = model_name
 
@@ -1273,6 +1307,9 @@ async def _stream_via_chat_completions(
             if hasattr(chunk, "usage") and chunk.usage:
                 input_tokens = chunk.usage.prompt_tokens or 0
                 output_tokens = chunk.usage.completion_tokens or 0
+                _det = getattr(chunk.usage, "prompt_tokens_details", None)
+                _c = (getattr(_det, "cached_tokens", 0) or 0) if _det else 0
+                cached_tokens = _c if isinstance(_c, int) else 0
             continue
 
         if chunk.model:
@@ -1307,6 +1344,8 @@ async def _stream_via_chat_completions(
 
     latency_ms = int((time.time() - start_time) * 1000)
     print(f"✅ [OpenAI/chat] 响应结束 | 输入: {input_tokens}, 输出: {output_tokens}, 字符: {content_chars}, 延迟: {latency_ms}ms")
+    _cache_pct = round(cached_tokens / input_tokens * 100) if input_tokens else 0
+    print(f"💾 [Cache] OpenAI/chat | cached={cached_tokens}/{input_tokens} ({_cache_pct}%)")
 
     # 判断"无返回"以 content_chars 为准（sub2api Gemini 路径不带 usage，output_tokens 恒为 0）
     if content_chars == 0 and output_tokens == 0:
@@ -1316,6 +1355,7 @@ async def _stream_via_chat_completions(
     yield {
         "usage": {
             "model": actual_model,
+            "cached_tokens": cached_tokens,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "latency_ms": latency_ms,
@@ -1427,6 +1467,7 @@ async def _stream_via_responses(
     thinking_level: str,
     start_time: float,
     conversation_id: str = "",
+    cache_session_id: str = "",
     enable_search: bool = False,
     enable_image_tools: bool = False,
     image_tool_inputs: Optional[List[bytes]] = None,
@@ -1478,6 +1519,17 @@ async def _stream_via_responses(
     )
     if _input_items_override is not None:
         full_input_items = list(_input_items_override)
+    elif (not _supports_store) and app_config.ENABLE_CACHE_BLOCKS:
+        # Claude 每轮全量提交历史，仅 system 断点无法缓存多轮历史；在最后一条历史消息追加断点（总断点数 <= 4）
+        full_input_items = attach_history_cache_breakpoint(
+            full_input_items, responses_format=True
+        )
+
+    effective_cache_key = (
+        build_cache_session_key(app_config.BOT_ID, cache_session_id)
+        if cache_session_id
+        else (build_cache_session_key(app_config.BOT_ID, conversation_id) if conversation_id else "")
+    )
 
     prev_response_id = (
         responses_state.get_response_id(conversation_id)
@@ -1543,6 +1595,11 @@ async def _stream_via_responses(
 
         if use_prev and prev_response_id:
             kw["previous_response_id"] = prev_response_id
+        if effective_cache_key:
+            kw["extra_headers"] = {"X-Session-Id": effective_cache_key}
+            # OpenAI Responses 原生支持 prompt_cache_key 提升服务端分片命中率；Claude 仅传 X-Session-Id 避免未知字段报错
+            if _supports_store:
+                kw["prompt_cache_key"] = effective_cache_key
         return kw
 
     create_kwargs = _build_kwargs(use_prev=True, items=input_items)
@@ -1776,6 +1833,7 @@ async def _stream_via_responses(
                 thinking_level,
                 start_time,
                 conversation_id="",
+                cache_session_id=cache_session_id,
                 enable_search=enable_search,
                 enable_image_tools=True,
                 image_tool_inputs=None,
@@ -1833,11 +1891,16 @@ async def call_openai_simple(prompt: str, max_tokens: Optional[int] = None) -> s
     """
     try:
         client = _build_client()
+        simple_cache_key = build_cache_session_key(app_config.BOT_ID, "simple", purpose="simple")
         kwargs: Dict[str, Any] = {
             "model": MODEL_ROUTER,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.7,
+            "extra_headers": {"X-Session-Id": simple_cache_key},
         }
+        _router_base = MODEL_ROUTER.lower().split("/")[-1]
+        if _router_base.startswith(("gpt-", "o1", "o3", "o4")):
+            kwargs["prompt_cache_key"] = simple_cache_key
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
         kwargs.update(_router_reasoning_options())
@@ -1857,8 +1920,6 @@ async def analyze_complexity_with_openai(
     用 OpenAI 轻量模型分析消息复杂度，输出路由建议。
     返回与 analyze_complexity_unified 相同的 dict 格式。
     """
-    soul_instruction = f"你的性格设定: {soul_text[:100]}\n   请让思考短语符合这个性格。\n   " if soul_text else ""
-
     model_options = {
         slot: get_litellm_model_config(slot).get("model", "")
         for slot in ("lite", "fast", "pro")
@@ -1867,10 +1928,8 @@ async def analyze_complexity_with_openai(
         "openai",
         model_options,
     )
-    analysis_prompt = f"""分析用户问题，返回 JSON 路由建议。
-
-问题: {content[:300]}
-有图片: {"是" if has_images else "否"}
+    # 全部静态规则与模型能力表前置到 system 消息，动态问题/图片/Soul 后置到 user 消息，最大化路由调用前缀缓存命中率
+    router_system_prompt = f"""分析用户问题，返回 JSON 路由建议。
 
 选择规则:
 1. model（三个选项）:
@@ -1886,8 +1945,8 @@ async def analyze_complexity_with_openai(
    - true: 需要实时信息（天气、新闻、股价、最新事件、当前日期）
    - false: 不需要（默认）
 
-4. thinking_text: 一句简短思考状态（10字以内，不用emoji），和问题内容相关
-   {soul_instruction}例如: 代码→"正在编译思路中", 数学→"开始推演计算", 闲聊→"让我想想"
+4. thinking_text: 一句简短思考状态（10字以内，不用emoji），和问题内容相关，若有性格设定请贴合该性格
+   例如: 代码→"正在编译思路中", 数学→"开始推演计算", 闲聊→"让我想想"
 
 5. temperature:
    - "precise": 代码、数学、翻译、事实查询
@@ -1905,17 +1964,52 @@ async def analyze_complexity_with_openai(
 只返回JSON:
 {{"model":"fast","thinking_level":"low","need_search":false,"temperature":"balanced","need_image_gen":false,"need_image_edit":false,"reason":"简短原因","thinking_text":"正在思考"}}"""
 
+    soul_section = f"你的性格设定: {soul_text[:100]}\n请让 thinking_text 符合这个性格。\n\n" if soul_text else ""
+    router_user_prompt = f"""{soul_section}问题: {content[:300]}
+有图片: {"是" if has_images else "否"}"""
+
+    system_content: Any = router_system_prompt
+    if _is_claude_model(MODEL_ROUTER) and app_config.ENABLE_CACHE_BLOCKS:
+        system_content = [
+            {
+                "type": "text",
+                "text": router_system_prompt,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+    router_messages = [
+        {"role": "system", "content": system_content},
+        {"role": "user", "content": router_user_prompt},
+    ]
+
     try:
         client = _build_client()
+        router_cache_key = build_cache_session_key(app_config.BOT_ID, "router", purpose="router")
+        create_kwargs: Dict[str, Any] = {
+            "model": MODEL_ROUTER,
+            "messages": router_messages,
+            "temperature": 0.1,
+            "extra_headers": {"X-Session-Id": router_cache_key},
+            **_router_reasoning_options(),
+        }
+        _router_base = MODEL_ROUTER.lower().split("/")[-1]
+        if _router_base.startswith(("gpt-", "o1", "o3", "o4")):
+            create_kwargs["prompt_cache_key"] = router_cache_key
         # 不设 max_tokens：让上游用默认值（通常 4096+）。原本 300 太小会让 thinking 模型
         # （如 Gemini 3.5-flash）把预算全用在思考上、留给输出 0 token，导致 finish_reason=
         # length + 空 content。输出只是短 JSON（~100 token），用上游默认 budget 余量充足。
-        response = await client.chat.completions.create(
-            model=MODEL_ROUTER,
-            messages=[{"role": "user", "content": analysis_prompt}],
-            temperature=0.1,
-            **_router_reasoning_options(),
-        )
+        try:
+            response = await client.chat.completions.create(**create_kwargs)
+        except openai.BadRequestError:
+            if not isinstance(system_content, list):
+                raise
+            # 部分 Chat Completions 网关不接受数组形态的 system content；降级为纯文本 system 重试一次
+            fallback_kwargs = dict(create_kwargs)
+            fallback_kwargs["messages"] = [
+                {"role": "system", "content": router_system_prompt},
+                {"role": "user", "content": router_user_prompt},
+            ]
+            response = await client.chat.completions.create(**fallback_kwargs)
         result_text = response.choices[0].message.content or ""
         if not result_text:
             finish_reason = getattr(response.choices[0], "finish_reason", "?")

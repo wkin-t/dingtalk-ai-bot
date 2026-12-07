@@ -379,10 +379,54 @@ ENABLE_SEARCH = os.getenv("ENABLE_SEARCH", "true").lower() == "true"
 SEARCH_FALLBACK_PROVIDER = os.getenv("SEARCH_FALLBACK_PROVIDER", "none").strip().lower()
 
 # 多 agent 角色重塑 + cache + 采样改造 feature flags
-ENABLE_CACHE_BLOCKS    = _get_bool("ENABLE_CACHE_BLOCKS", True)       # B: system prompt 分块 cache
+ENABLE_CACHE_BLOCKS    = _get_bool("ENABLE_CACHE_BLOCKS", True)       # B: system prompt + 历史尾部分块 cache
 ENABLE_TOP_P_PIPELINE  = _get_bool("ENABLE_TOP_P_PIPELINE", True)     # C: top_p 贯穿到各 backend
 ENABLE_ROLE_REWRITE    = _get_bool("ENABLE_ROLE_REWRITE", True)       # A: 其他 bot 的 assistant 消息转 user
 ENABLE_SAMPLE_OVERRIDE = _get_bool("ENABLE_SAMPLE_OVERRIDE", True)    # D: /temp /top_p 手动覆盖
+
+def resolve_default_history_cache_anchor_ttl_seconds(
+    ai_backend: str | None = None,
+    *,
+    models: tuple[str, ...] | None = None,
+    bot_id: str | None = None,
+) -> int:
+    """按后端、主模型家族与容器身份推断历史锚定默认 TTL（秒），贴合上游 Prompt Cache 寿命。
+
+    线上实测缓存衰减边界：
+    - Antigravity/Anthropic Claude 及 OpenRouter ephemeral 缓存约 5 分钟（>5m 跌至 0%）→ 默认 300s；
+    - Gemini (Vertex) 与 OpenAI 缓存有效窗口约 30 分钟 → 默认 1800s。
+    """
+    backend = (AI_BACKEND if ai_backend is None else str(ai_backend)).strip().lower()
+    if backend in {"openrouter", "anthropic", "claude"}:
+        return 300
+    candidate_models = (MODEL_PRO, MODEL_FAST, MODEL_LITE) if models is None else models
+    for raw_model in candidate_models:
+        model_lower = str(raw_model or "").strip().lower()
+        if not model_lower:
+            continue
+        if model_lower.startswith("anthropic/") or "claude" in model_lower:
+            return 300
+    resolved_bot_id = (
+        BOT_ID
+        if (bot_id is None and ai_backend is None and models is None)
+        else str(bot_id or "")
+    ).strip().lower()
+    if resolved_bot_id in {"anthropic", "claude", "openrouter"}:
+        return 300
+    return 1800
+
+
+# Prompt Cache 历史前缀迟滞锚定：命中锚点时在 [MAX_HISTORY_LENGTH, MAX_HISTORY_LENGTH + stride] 内只追加不弹头
+# 未显式设置 HISTORY_CACHE_ANCHOR_TTL_SECONDS 时按后端/模型自动对齐上游缓存寿命（Claude/OpenRouter 300s，Gemini/OpenAI 1800s）
+ENABLE_HISTORY_CACHE_ANCHOR = _get_bool("ENABLE_HISTORY_CACHE_ANCHOR", True)
+HISTORY_CACHE_ANCHOR_STRIDE = max(0, _get_int("HISTORY_CACHE_ANCHOR_STRIDE", 20))
+HISTORY_CACHE_ANCHOR_TTL_SECONDS = max(
+    60,
+    _get_int(
+        "HISTORY_CACHE_ANCHOR_TTL_SECONDS",
+        resolve_default_history_cache_anchor_ttl_seconds(),
+    ),
+)
 
 # 全自主搜索：fast/pro 档始终给原生支持搜索的路径挂搜索工具，由模型自决是否搜索
 # （挂工具本身不产生搜索费用，模型实际搜了才计费）。false 回到路由 need_search 关键词门控。

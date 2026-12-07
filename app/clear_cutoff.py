@@ -77,6 +77,12 @@ def set_cutoff(session_key: str, *, set_by: str, set_by_nick: str) -> str:
     except Exception as e:
         print(f"⚠️ [clear_cutoff] clear_response_id 失败: {e}")
 
+    try:
+        from app.ai.prompt_cache import clear_history_cache_anchor
+        clear_history_cache_anchor(session_key, bot_id=BOT_ID)
+    except Exception as e:
+        print(f"⚠️ [clear_cutoff] clear_history_cache_anchor 失败: {e}")
+
     return now
 
 
@@ -98,3 +104,9 @@ def reset_cutoff(session_key: str) -> None:
         clear_response_id(session_key)
     except Exception as e:
         print(f"⚠️ [clear_cutoff] clear_response_id 失败: {e}")
+
+    try:
+        from app.ai.prompt_cache import clear_history_cache_anchor
+        clear_history_cache_anchor(session_key, bot_id=BOT_ID)
+    except Exception as e:
+        print(f"⚠️ [clear_cutoff] clear_history_cache_anchor 失败: {e}")
