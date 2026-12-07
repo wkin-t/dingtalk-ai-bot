@@ -1835,9 +1835,10 @@ class TestRemainingCacheHardening:
             )
             == "请帮我看下，这个报错怎么修"
         )
+        # dws 或部分客户端发送消息时 Stream 文本保留 @当前机器人，需同步剥离以与下轮 dws 历史逐字节一致
         assert (
             restore_at_mentions_from_dws_text("@Gemini小助手 你好", "@Gemini小助手 你好", bot_id="gemini")
-            == "@Gemini小助手 你好"
+            == "你好"
         )
         # 纯 @机器人 防空保留原文；restore_at_mentions_from_dws_text 不应被防空回退干扰
         assert strip_self_bot_mentions("@Gemini小助手", bot_id="gemini", preserve_if_empty=True) == "@Gemini小助手"
@@ -2220,3 +2221,23 @@ class TestRemainingCacheHardening:
         kept_anchor = next(v for k, v in prompt_cache._history_anchors.items() if k[1] == "cid-keep")
         with pytest.raises(AttributeError):
             kept_anchor.message_id = "mutated"  # type: ignore[misc]
+
+    def test_restore_at_mentions_strips_self_mention_retained_in_stream_text(self):
+        """dws/部分客户端发送消息时 Stream 文本可能保留 @机器人名，需与下轮 dws 历史剥离结果逐字节一致。"""
+        from app.dws_context import restore_at_mentions_from_dws_text, strip_self_bot_mentions
+
+        stream_text = "@Gemini小助手 [缓存测试 1/3] 请总结代码评审要点。"
+        dws_text = "@Gemini小助手  [缓存测试 1/3] 请总结代码评审要点。"
+        current_out = restore_at_mentions_from_dws_text(
+            stream_text,
+            dws_text,
+            bot_id="gemini",
+            bot_name="Gemini小助手",
+        )
+        history_out = strip_self_bot_mentions(
+            dws_text,
+            bot_id="gemini",
+            bot_name="Gemini小助手",
+        )
+        assert current_out == "[缓存测试 1/3] 请总结代码评审要点。"
+        assert current_out == history_out

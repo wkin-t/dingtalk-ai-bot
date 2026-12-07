@@ -1963,7 +1963,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                 thinking_brief = full_thinking[:80].replace("\n", " ").strip()
                 if len(full_thinking) > 80:
                     thinking_brief += "..."
-                status_text = f"<font color='#aaaaaa' size='2'>🧠 {thinking_brief}</font>"
+                status_text = f"<font color='#1f2329' size='2'>🧠 {thinking_brief}</font>"
             # 没有 thinking 时不显示摘要，避免与主内容重复
 
             # 显示模型、thinking level 和联网状态
@@ -1972,7 +1972,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             from app.ai.backend import should_show_search_icon
             if AI_BACKEND == "openclaw":
                 search_icon = "🌐" if should_show_search_icon(search_info) else ""
-                status_text += f"\n\n<font color='#808080' size='2'>🧠 {thinking_level} {search_icon}</font>"
+                status_text += f"\n\n<font color='#1f2329' size='2'>🧠 {thinking_level} {search_icon}</font>"
             else:
                 model_status = _build_model_status(usage_info, target_model)
                 search_icon = "🌐" if should_show_search_icon(search_info) else ""
@@ -1983,7 +1983,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                     _top_p_part = f" | top_p={final_top_p:.2f}⚙️"
                 else:
                     _top_p_part = " | top_p=default"
-                status_text += f"\n\n<font color='#808080' size='2'>{model_status} | 🧠 {thinking_level} | t={_display_temp:.1f}{_temp_marker}{_top_p_part} {search_icon}</font>"
+                status_text += f"\n\n<font color='#1f2329' size='2'>{model_status} | 🧠 {thinking_level} | t={_display_temp:.1f}{_temp_marker}{_top_p_part} {search_icon}</font>"
 
             final_content = card_response
             card_body_draft = None if image_tools_used else prepare_card_body(
@@ -1992,7 +1992,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                 out_track_id=out_track_id, body=history_response,
             )
             if card_body_draft is not None:
-                status_text += f"\n\n<font color='#aaaaaa' size='2'>{card_body_draft.footer}</font>"
+                status_text += f"\n\n<font color='#1f2329' size='2'>{card_body_draft.footer}</font>"
 
             # Soul 自主进化（异步后台，不阻塞响应）
             try:

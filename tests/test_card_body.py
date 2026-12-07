@@ -258,6 +258,8 @@ def test_footer_accepts_only_the_exact_dingtalk_status_font_wrapper():
     )
     wrapped = f"正文\n<font color='#aaaaaa' size='2'>{draft.footer}</font>"
     assert _extract_footer(wrapped) == (draft.reference, draft.footer.rsplit(".", 1)[1])
+    wrapped_dark = f"正文\n<font color='#1f2329' size='2'>{draft.footer}</font>"
+    assert _extract_footer(wrapped_dark) == (draft.reference, draft.footer.rsplit(".", 1)[1])
     assert _extract_footer(f"正文\n{draft.footer}") == (
         draft.reference,
         draft.footer.rsplit(".", 1)[1],
@@ -718,3 +720,86 @@ async def test_feature_flag_disables_prepare_confirm_and_restore(monkeypatch):
     assert await confirm_card_body(None) is False
     item = _item("原始")
     assert await restore_card_bodies([item], corp_id="corp-1", conversation_id="cid-1") == [item]
+
+
+@pytest.mark.asyncio
+async def test_restore_falls_back_to_verified_message_id_when_dws_flaps_to_card_placeholder():
+    from app.card_body import (
+        _message_index_key,
+        _record_for,
+        confirm_card_body,
+        prepare_card_body,
+        restore_card_bodies,
+    )
+
+    body = "完整 Markdown 回复：包含 **加粗** 与 `代码`。"
+    draft = prepare_card_body(
+        corp_id="corp-1",
+        conversation_id="cid-1",
+        sender_id="bot-1",
+        out_track_id="track-flap",
+        body=body,
+    )
+    assert draft is not None
+    stored_kv: dict[str, str] = {}
+
+    class _MiniRedis:
+        def eval(self, script, numkeys, key, index_key, payload, ttl, ts, ref, max_n, prefix):
+            stored_kv[key] = payload
+            return 1
+
+        def set(self, key, value, ex=None, nx=False):
+            if nx and key in stored_kv:
+                return False
+            stored_kv[key] = value
+            return True
+
+        def mget(self, keys):
+            return [stored_kv.get(k) for k in keys]
+
+    mini = _MiniRedis()
+    with patch("app.card_body._lookup_delivered_message_id", return_value="msg-flap"), patch(
+        "app.card_body._redis_client", mini
+    ):
+        assert await confirm_card_body(draft) is True
+
+    assert _message_index_key("corp-1", "cid-1", "bot-1", "msg-flap") in stored_kv
+
+    # 当钉钉 dws 偶发退化返回 `[卡片]`（不含 ref footer）时，仍可凭已校验的 (corp, cid, sender, msg_id) 回读
+    flapped_item = _item("[卡片]", message_id="msg-flap", sender_id="bot-1", conversation_id="cid-1")
+    with patch("app.card_body._redis_client", mini):
+        restored = await restore_card_bodies([flapped_item], corp_id="corp-1", conversation_id="cid-1")
+    assert restored[0]["display_text"] == body
+
+    # 跨企业 / 跨发送人仍严格 fail-closed 拒绝
+    wrong_sender = _item("[卡片]", message_id="msg-flap", sender_id="bot-other", conversation_id="cid-1")
+    with patch("app.card_body._redis_client", mini):
+        denied_sender = await restore_card_bodies([wrong_sender], corp_id="corp-1", conversation_id="cid-1")
+        denied_corp = await restore_card_bodies([flapped_item], corp_id="corp-other", conversation_id="cid-1")
+    assert denied_sender[0]["display_text"] == "[卡片]"
+    assert denied_corp[0]["display_text"] == "[卡片]"
+
+    # 已有历史卡片（仅存在主 key，尚未写 msg 二级索引）通过 footer 回读后应自动回填二级索引
+    legacy_draft = prepare_card_body(
+        corp_id="corp-1",
+        conversation_id="cid-1",
+        sender_id="bot-1",
+        out_track_id="track-legacy",
+        body="历史卡片正文",
+    )
+    assert legacy_draft is not None
+    stored_kv[f"dingtalk_card_body:v1:{legacy_draft.reference}"] = json.dumps(
+        _record_for(legacy_draft, "msg-legacy"), ensure_ascii=False
+    )
+    with_footer = _item(
+        f"摘要\n<font color='#1f2329' size='2'>{legacy_draft.footer}</font>",
+        message_id="msg-legacy",
+        sender_id="bot-1",
+        conversation_id="cid-1",
+    )
+    flapped_legacy = _item("[卡片]", message_id="msg-legacy", sender_id="bot-1", conversation_id="cid-1")
+    with patch("app.card_body._redis_client", mini):
+        first_pass = await restore_card_bodies([with_footer], corp_id="corp-1", conversation_id="cid-1")
+        second_pass = await restore_card_bodies([flapped_legacy], corp_id="corp-1", conversation_id="cid-1")
+    assert first_pass[0]["display_text"] == "历史卡片正文"
+    assert second_pass[0]["display_text"] == "历史卡片正文"

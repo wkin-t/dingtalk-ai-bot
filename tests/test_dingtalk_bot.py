@@ -904,7 +904,10 @@ async def test_dingtalk_consumer_promotes_reasoning_summary_to_final_status():
     ])
 
     assert "最终回答" in final_update["msgContent"]
-    assert "<font color='#aaaaaa' size='2'>🧠 核对证据并形成结论</font>" in final_update["statusText"]
+    assert "<font color='#1f2329' size='2'>🧠 核对证据并形成结论</font>" in final_update["statusText"]
+    assert "<font color='#1f2329' size='2'>" in final_update["statusText"]
+    assert "#aaaaaa" not in final_update["statusText"]
+    assert "#808080" not in final_update["statusText"]
 
 
 @pytest.mark.asyncio
@@ -916,6 +919,7 @@ async def test_dingtalk_consumer_without_reasoning_has_no_fake_summary():
     ])
 
     assert "普通回答" in final_update["msgContent"]
+    assert "<font color='#1f2329' size='2'>🧠" not in final_update["statusText"]
     assert "<font color='#aaaaaa' size='2'>🧠" not in final_update["statusText"]
 
 

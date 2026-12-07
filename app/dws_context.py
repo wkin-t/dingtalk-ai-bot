@@ -1447,6 +1447,7 @@ def extract_clean_dws_item(item: dict[str, Any]) -> dict[str, Any] | None:
         or message_type in {"interactiveCard", "actionCard", "markdownCard", "system"}
         or raw_text.lstrip().startswith("👋 @")
         or "<font color='#808080'" in raw_text
+        or "<font color='#1f2329'" in raw_text
     )
 
     quoted_info = (
@@ -1829,13 +1830,23 @@ def restore_at_mentions_from_dws_text(
     remaining_mentions = set(_extract_at_mentions(cleaned))
     if remaining_mentions - stream_mentions:
         return cleaned
-    # 群聊中段 @当前机器人 时，Stream 直接移除提及词可能留下双空格或标点前空格；
-    # 若仅存在空白差异且确实剥离了 @当前机器人，统一规范化以保证跨轮前缀逐字节一致。
+    # 群聊中段 @当前机器人（或通过 dws/部分客户端发送时 Stream 仍保留 @当前机器人）时，
+    # 统一使用剥离 @当前机器人 后的规范正文，确保本轮当前消息与下轮 dws 历史逐字节一致。
+    stream_stripped = strip_self_bot_mentions(
+        stream_text or "",
+        bot_id=bot_id,
+        bot_name=bot_name,
+        preserve_if_empty=False,
+    )
     if (
         cleaned
         and cleaned != raw_dws
         and cleaned != stream_text
-        and re.sub(r"\s+", "", cleaned) == re.sub(r"\s+", "", stream_text or "")
+        and re.sub(r"\s+", "", cleaned)
+        in {
+            re.sub(r"\s+", "", stream_text or ""),
+            re.sub(r"\s+", "", stream_stripped),
+        }
     ):
         return cleaned
     return stream_text
