@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -437,7 +438,9 @@ class TestHistoryCacheAnchor:
         monkeypatch.setattr("app.dws_context.cfg.ENABLE_HISTORY_CACHE_ANCHOR", True)
         monkeypatch.setattr("app.dws_context.cfg.HISTORY_CACHE_ANCHOR_STRIDE", 1)
 
-        # 预先建立一个指向 m1 的锚点（updated_at=100.0）
+        # 预先建立一个指向 m1 的锚点。用远早于当前 monotonic 的时间戳，
+        # 避免锚点是否过期取决于机器 uptime（CI 新 runner 上 monotonic 很小，
+        # now=100.0 会让锚点“未过期”并扩窗跳过邻居查询，测试随环境漂移）。
         existing_items = [
             {"message_id": "m1", "timestamp": "2026-12-07 10:00:01"},
             {"message_id": "m2", "timestamp": "2026-12-07 10:00:02"},
@@ -452,7 +455,7 @@ class TestHistoryCacheAnchor:
             max_history_length=2,
             stride=1,
             ttl_seconds=1800,
-            now=100.0,
+            now=time.monotonic() - 10000.0,
         )
         before_snapshot = dict(prompt_cache._history_anchors)
 
