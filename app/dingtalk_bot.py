@@ -4,6 +4,8 @@ import time
 import base64
 import json
 import re
+import weakref
+from dataclasses import dataclass
 import dingtalk_stream
 from dingtalk_stream import AckMessage
 from app.config import (
@@ -18,6 +20,7 @@ from app.config import (
     AVAILABLE_MODELS,
     AI_BACKEND,
     IMAGE_BACKEND,
+    ENABLE_IMAGE_TOOLS,
     BOT_ID,
     OPENCLAW_CONTEXT_MESSAGES,
     OPENCLAW_TOOLS_URL,
@@ -34,20 +37,20 @@ from app.config import (
     DINGTALK_IMAGE_MSG_PARAM_TEMPLATE,
     STREAM_UPDATE_THROTTLE,
     ENABLE_BQB,
-    ENABLE_DWS_GROUP_CONTEXT,
-    ENABLE_DWS_QUOTE_CONTEXT,
+    DWS_EXPECTED_CORP_ID,
 )
 from app.bqb import (
     strip_bqb_tags_for_streaming,
     resolve_bqb_tags,
     schedule_bqb_index_warmup,
 )
-from app.dws_context import DwsContextBundle, fetch_dws_context_bundle
-from app.memory import get_history, update_history, clear_history, get_session_key
+from app.dws_context import DwsContextBundle, fetch_dws_context_bundle, check_dws_corp_access
+from app.memory import get_session_key
 from app.ai.handler import TEMPERATURE_MAP
 from app.ai.router import should_force_search
 from app.ai.sampling_clamp import clamp_temperature
 from app.dingtalk_card import DingTalkCardHelper
+from app.card_body import prepare_card_body, confirm_card_body
 from app.gemini_client import (
     analyze_complexity_with_model as _analyze_with_gemini,
     call_gemini_sync,
@@ -56,9 +59,10 @@ from app.gemini_client import (
     safe_model_name,
 )
 from app.image_gen import generate_image, edit_image
-from app.image_store import save_image
 from app.openclaw_tools_client import invoke_tool, build_asr_arguments, build_file_arguments, build_vision_arguments
 from app.reference import maybe_inject_reference
+from app.dws_members import members_prompt, resolve_mentions
+from app.dingtalk_reactions import ProcessingReactionScope, collect_processing_message_ids
 
 # 尝试导入使用统计模块
 try:
@@ -70,7 +74,61 @@ except Exception as e:
 
 # --- 全局变量定义 ---
 message_buffer = {}
-session_locks = {}  # 会话级锁字典
+
+_IMAGE_ERROR_SAFE_PREFIXES = (
+    "图片生成被安全过滤器拒绝",
+    "无法生成图片",
+    "生图 API 未返回任何图片",
+    "改图 API 未返回任何图片",
+    "图片生成返回数量不足",
+    "图片文件过大",
+    "图片像素过大",
+    "图片格式",
+    "钉钉媒体上传未返回有效 media_id",
+    "图片内容为空",
+)
+
+IMAGE_CANCEL_FINALIZE_TIMEOUT_SECONDS = 1.0
+
+
+def _safe_image_error(error: BaseException) -> str:
+    """图片分支只保留稳定业务摘要，避免把上游响应或凭据写入卡片/日志。"""
+    message = str(error)
+    for prefix in _IMAGE_ERROR_SAFE_PREFIXES:
+        if message.startswith(prefix):
+            return prefix
+    return safe_error_summary(error, "provider")
+
+
+async def _finalize_cancelled_image(card_helper, out_track_id: str, content: str) -> None:
+    """在有限预算内尽力结束图片卡片，并保留原始取消异常。"""
+    try:
+        await asyncio.wait_for(
+            card_helper.stream_update(
+                out_track_id,
+                content,
+                is_finalize=True,
+                is_full=True,
+            ),
+            timeout=IMAGE_CANCEL_FINALIZE_TIMEOUT_SECONDS,
+        )
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        print("⚠️ [图片] 取消收尾超时")
+    except Exception as error:
+        print(f"⚠️ [图片] 取消收尾失败（{type(error).__name__}）")
+
+
+@dataclass
+class BufferedTurnContext:
+    incoming_messages: list
+    current_message_ids: list
+    at_user_ids: list
+    group_info: dict | None
+
+# 等待者和持有者保留强引用，空闲会话的锁可自动释放，避免群聊锁永久积累。
+session_locks = weakref.WeakValueDictionary()
 processing_sessions = set()  # 正在处理的会话集合
 group_info_cache = {}  # 群信息缓存 (conversation_id -> {"name": str, "timestamp": float})
 
@@ -83,7 +141,7 @@ MESSAGE_ID_TTL = 300  # 消息 ID 缓存 5 分钟
 
 def _extract_image_gen_json_block(text: str) -> tuple[str, dict | None]:
     """
-    Extract an image generation result JSON block from model output.
+    Deprecated：旧 OpenClaw 生图 JSON 协议，仅保留旧后端兼容。
 
     Expected marker: "【生图结果JSON】"
     Supported formats:
@@ -487,17 +545,8 @@ async def _maybe_evolve_soul(conversation_id: str, messages: list, ai_response: 
         conversation_text += f"[{role}] {_sanitize_evolution_input(str(content))}\n"
     conversation_text += f"[assistant] {ai_response[:300]}\n"
 
+    # 静态反思规则与输出格式前置，将动态 Soul 与近期对话后置以提高前缀缓存命中率
     evolution_prompt = f"""你是一个 AI 助手，刚完成了一次对话。请回顾并反思。
-
-你当前的性格设定（Soul）:
----
-{current_soul or '(还没有 Soul，这是第一次)'}
----
-
-最近的对话:
----
-{conversation_text}
----
 
 请思考：
 - 你对群里的人和对话氛围有什么新的感受？
@@ -510,7 +559,17 @@ async def _maybe_evolve_soul(conversation_id: str, messages: list, ai_response: 
 {{"changed": true, "new_soul": "完整的新 Soul。可以在开头用 1-2 句话写下你的近期感悟（帮助未来的你理解为何这样定义），然后是核心角色定义。5-12 行，第一人称，简洁有力。"}}
 
 进化要渐进——保留你认可的核心特质，只调整需要变化的部分。
-只返回 JSON，不要其他内容。"""
+只返回 JSON，不要其他内容。
+
+你当前的性格设定（Soul）:
+---
+{current_soul or '(还没有 Soul，这是第一次)'}
+---
+
+最近的对话:
+---
+{conversation_text}
+---"""
 
     result = await _ask_lightweight_model(evolution_prompt)
 
@@ -783,6 +842,7 @@ async def _enrich_image_prompt(
     soul_text: str = "",
 ) -> str:
     """
+    Deprecated：旧预分析生图分支的 Prompt 增强，仅供 ENABLE_IMAGE_TOOLS=false 回滚。
     用轻量模型 + 聊天记录 + Soul 生成精细的生图 prompt
     返回增强后的英文图片描述；失败时降级为 raw_prompt
     """
@@ -790,7 +850,17 @@ async def _enrich_image_prompt(
     recent = []
     for msg in messages[-12:]:
         role = msg.get("role", "")
-        text = msg.get("content", "")
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            text = "\n".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            )
+        else:
+            text = content
         if role == "system" or not text:
             continue
         recent.append(f"{'用户' if role == 'user' else 'AI'}: {text[:200]}")
@@ -836,6 +906,26 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
         self.card_template_id = CARD_TEMPLATE_ID  # 从环境变量读取
         
         # thinking_text 由预分析模型动态生成（结合 Soul 个性）
+
+    def proactive_conversation_lock(self, conversation_id: str):
+        key = (BOT_ID, conversation_id)
+        lock = session_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            session_locks[key] = lock
+        return lock
+
+    def proactive_has_pending(self, conversation_id: str) -> bool:
+        return any(getattr(value.get("incoming_message"), "conversation_id", None) == conversation_id
+            for value in message_buffer.values())
+
+    async def generate_proactive_text(self, snapshot):
+        from app.proactive_chat import generate_proactive_text
+        return await generate_proactive_text(snapshot, soul_content=_load_soul(snapshot.conversation_id))
+
+    async def send_proactive_text(self, snapshot, text, delivery_id, send_guard):
+        return await self.card_helper.deliver_proactive_card(
+            snapshot.conversation_id, self.card_template_id, text, delivery_id, send_guard)
 
     def _calculate_cost(self, model_usage: list) -> float:
         """根据模型用量计算费用 (美元)"""
@@ -928,7 +1018,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             print(f"⚠️ 获取统计失败: {safe_error}")
             self.reply_markdown("系统提示", f"⚠️ 获取统计失败: {safe_error}", incoming_message)
 
-    def _build_display_content(self, thinking: str, response: str, is_thinking: bool = False) -> str:
+    def _build_display_content(self, thinking: str, response: str, is_thinking: bool = False, *, members=None) -> str:
         """
         构建显示内容，包含 thinking 和正式回复
 
@@ -952,6 +1042,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             display_response = response.replace("[AILoading]", "……")
             if ENABLE_BQB:
                 display_response = strip_bqb_tags_for_streaming(display_response)
+            display_response, _ = resolve_mentions(display_response, members or [], card=True)
             lines = display_response.split('\n')
             filtered_lines = [line for line in lines if not line.strip().startswith("> 📝 概要：")]
             display_response = "\n".join(filtered_lines).strip()
@@ -985,7 +1076,71 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
         group_info=None,
         incoming_messages=None,
         current_message_ids=None,
+        buffered_context=None,
     ):
+        """为一轮 AI 请求管理用户消息上的处理中 reaction。
+
+        核心处理保留在 ``_handle_ai_stream_core``，这样 dws、路由、卡片和
+        流式阶段的既有早返回都共享同一套清理边界。
+        """
+
+        reaction_ids = collect_processing_message_ids(
+            incoming_message,
+            buffered_context=buffered_context,
+            current_message_ids=current_message_ids,
+            incoming_messages=incoming_messages,
+        )
+        reaction_scope = ProcessingReactionScope(
+            getattr(self, "card_helper", None),
+            conversation_id,
+            reaction_ids,
+        )
+        core_error: BaseException | None = None
+        try:
+            await reaction_scope.start()
+            return await self._handle_ai_stream_core(
+                incoming_message,
+                content,
+                conversation_id,
+                at_user_ids,
+                image_data_list=image_data_list,
+                group_info=group_info,
+                incoming_messages=incoming_messages,
+                current_message_ids=current_message_ids,
+                buffered_context=buffered_context,
+            )
+        except BaseException as exc:
+            core_error = exc
+            raise
+        finally:
+            try:
+                await reaction_scope.close()
+            except asyncio.CancelledError:
+                # 核心异常（包括取消）优先于 cleanup 的二次取消；如果核心
+                # 已经正常返回，则让外层取消仍按原语义传播。
+                if core_error is None:
+                    raise
+            except Exception:
+                # reaction 是辅助能力，不能覆盖 AI 请求本身的结果或异常。
+                pass
+
+    async def _handle_ai_stream_core(
+        self,
+        incoming_message,
+        content,
+        conversation_id,
+        at_user_ids,
+        image_data_list=None,
+        group_info=None,
+        incoming_messages=None,
+        current_message_ids=None,
+        buffered_context=None,
+    ):
+        if buffered_context is not None:
+            incoming_messages = buffered_context.incoming_messages
+            current_message_ids = buffered_context.current_message_ids
+            at_user_ids = buffered_context.at_user_ids
+            group_info = buffered_context.group_info
         print(f"🚀 开始处理 AI 请求: {content} (User: {incoming_message.sender_id})")
         print(f"🔍 [调试] handle_ai_stream 接收到的 content 参数: '{content}'")
         if image_data_list:
@@ -993,12 +1148,16 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
 
         raw_user_content = content
         router_content = content
+        effective_msg_ids = list(current_message_ids) if current_message_ids is not None else ([incoming_message.message_id] if getattr(incoming_message, "message_id", None) else [])
+        user_uploaded_count = len(image_data_list or [])
+        quoted_img_count = 0
+        effective_image_list = list(image_data_list or [])
 
         session_key = get_session_key(conversation_id, incoming_message.sender_id)
         use_openclaw_backend = AI_BACKEND == "openclaw"
 
         # 获取完整历史记录
-        full_history = get_history(session_key)
+        full_history = []
         dws_bundle = DwsContextBundle(
             merged_history=(
                 full_history[-MAX_HISTORY_LENGTH:]
@@ -1008,6 +1167,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
         )
 
         if use_openclaw_backend:
+            # Deprecated：OpenClaw 专属上下文与媒体兼容链路；当前钉钉使用后续 dws 分支。
             # 智能“历史引用”注入（仅用于本次 AI 请求，不写入历史）
             if DINGTALK_REFERENCE_AUTO_ENABLED:
                 injected_content, quote = maybe_inject_reference(
@@ -1095,7 +1255,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
 
             _cutoff_at = get_cutoff(session_key)
 
-            if ENABLE_DWS_GROUP_CONTEXT or ENABLE_DWS_QUOTE_CONTEXT:
+            if conversation_id:
                 effective_incoming = (
                     list(incoming_messages) if incoming_messages else [incoming_message]
                 )
@@ -1113,7 +1273,23 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                     raw_user_content=raw_user_content,
                     history_messages=full_history,
                     cutoff_at=_cutoff_at,
+                    dws_only=True,
                 )
+                if dws_bundle.corp_mismatch_error:
+                    self.reply_markdown(
+                        "dws 企业不一致错误",
+                        dws_bundle.corp_mismatch_error,
+                        incoming_message,
+                    )
+                    return
+                if dws_bundle.context_error:
+                    self.reply_markdown("dws 会话读取失败", dws_bundle.context_error, incoming_message)
+                    return
+                if dws_bundle.restored_user_content:
+                    raw_user_content = dws_bundle.restored_user_content
+                    content = router_content = raw_user_content
+                quoted_img_count = len(dws_bundle.quoted_images or [])
+                effective_image_list = list(dws_bundle.quoted_images or []) + list(image_data_list or [])
 
             if dws_bundle.quote_prompt_block:
                 content = f"{dws_bundle.quote_prompt_block}\n{raw_user_content}"
@@ -1133,10 +1309,12 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             if ENABLE_BQB:
                 schedule_bqb_index_warmup()
             soul_content = _load_soul(conversation_id) or None
+            member_context = members_prompt(dws_bundle.members, dws_bundle.members_complete)
             system_content = build_system_prompt_content(
                 group_info=group_info,
                 soul_content=soul_content,
                 enable_bqb=ENABLE_BQB,
+                member_context=member_context,
             )
 
             messages_raw = [{"role": "system", "content": system_content}]
@@ -1144,18 +1322,32 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             formatted_history = format_history_with_meta(
                 dws_bundle.merged_history, BOT_ID, cutoff_at=_cutoff_at
             )
+            quote_neighbor_messages = format_history_with_meta(dws_bundle.context_image_messages, BOT_ID)
 
-            if image_data_list:
+            if getattr(incoming_message, "conversation_type", None) == "2" and not dws_bundle.quote_prompt_block and formatted_history:
+                context_lines = []
+                for msg in formatted_history[-4:]:
+                    history_content = msg.get("content", "")
+                    if isinstance(history_content, list):
+                        history_content = "\n".join(part.get("text", "") for part in history_content if part.get("type") == "text")
+                    context_lines.append(str(history_content)[:120])
+                router_content = "[近期群聊上下文]\n" + "\n".join(context_lines) + "\n[当前用户消息]\n" + router_content
+
+            # 优先使用 dws 规范时间戳与发送人，消除 2s 缓冲导致的本轮/下轮前缀时间漂移
+            if dws_bundle.current_message_timestamp:
+                current_timestamp = dws_bundle.current_message_timestamp
+            else:
                 from datetime import datetime, timezone, timedelta
                 beijing_tz = timezone(timedelta(hours=8))
                 current_timestamp = datetime.now(beijing_tz).strftime("%Y-%m-%d %H:%M:%S")
+            sender_nick = dws_bundle.current_message_sender or incoming_message.sender_nick or "User"
 
-                sender_nick = incoming_message.sender_nick or "User"
-
+            if effective_image_list:
                 user_message_content = []
-                user_message_content.append({"type": "text", "text": f"[{current_timestamp}] {sender_nick}: [图片x{len(image_data_list)}] {content}"})
+                image_labels = " ".join(([f"[显式引用图片x{quoted_img_count}，原消息来源见引用上下文]"] if quoted_img_count else []) + ([f"[本次上传图片x{user_uploaded_count}]"] if user_uploaded_count else []))
+                user_message_content.append({"type": "text", "text": f"[{current_timestamp}] {sender_nick}: {image_labels} {content}"})
 
-                for i, img_data in enumerate(image_data_list):
+                for i, img_data in enumerate(effective_image_list):
                     b64_image = base64.b64encode(img_data).decode('utf-8')
                     # 根据魔数检测实际格式，避免 Bedrock 等严格 provider 校验 MIME 失败
                     if img_data[:8] == b'\x89PNG\r\n\x1a\n':
@@ -1175,24 +1367,24 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                     })
 
                 messages_raw.extend(formatted_history)
+                messages_raw.extend(quote_neighbor_messages)
                 messages_raw.append({"role": "user", "content": user_message_content})
 
             else:
                 # 无图片时：先添加历史记录，再添加当前用户消息
-                from datetime import datetime, timezone, timedelta
-                beijing_tz = timezone(timedelta(hours=8))
-                current_timestamp = datetime.now(beijing_tz).strftime("%Y-%m-%d %H:%M:%S")
-
-                sender_nick = incoming_message.sender_nick or "User"
                 print(f"🔍 [调试] 构造当前消息 - sender_nick='{sender_nick}', content='{content}'")
                 text_content = f"[{current_timestamp}] {sender_nick}: {content}"
                 messages_raw.extend(formatted_history)
+                messages_raw.extend(quote_neighbor_messages)
                 messages_raw.append({"role": "user", "content": text_content})
 
                 # 调试：打印发送给 Gemini 的完整消息
                 print(f"🔍 [调试] 发送给 Gemini 的历史记录数量: {len(formatted_history)}")
                 if formatted_history:
-                    print(f"🔍 [调试] 最后一条历史: {formatted_history[-1].get('content', '')[:200]}")
+                    last_history = formatted_history[-1].get("content", "")
+                    if isinstance(last_history, list):
+                        last_history = "\n".join(part.get("text", "") for part in last_history if part.get("type") == "text")
+                    print(f"🔍 [调试] 最后一条历史: {last_history[:200]}")
                 print(f"🔍 [调试] 当前消息: {text_content}")
 
         from app.ai.messages_pipeline import prepare_messages_for_backend
@@ -1201,7 +1393,18 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
 
         # 智能路由（提前到卡片创建前，让初始卡片直接显示正确的思考文字）
         print(f"🔄 [路由] AI 后端: {AI_BACKEND}")
-        has_images = bool(image_data_list)
+        has_images = bool(effective_image_list or dws_bundle.context_images)
+        if dws_bundle.context_images:
+            router_content = (
+                f"[图片来源：历史上下文 {len(dws_bundle.context_images)} 张，"
+                f"显式引用 {quoted_img_count} 张，本次上传 {user_uploaded_count} 张；历史图片不是本次上传]\n"
+                + router_content
+            )
+        if router_content != raw_user_content:
+            router_content = (
+                f"[当前用户消息]\n{raw_user_content}\n"
+                f"[辅助上下文]\n{router_content}"
+            )
         soul_text = _load_soul(conversation_id)
         complexity = {}
         route_slot = None
@@ -1232,7 +1435,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             target_model = complexity.get("model", "fast")
             thinking_level = complexity.get("thinking_level", "low")
             route_slot = _resolve_main_route_slot(complexity, thinking_level)
-            need_search = bool(complexity.get("need_search", False)) or should_force_search(router_content)
+            need_search = bool(complexity.get("need_search", False)) or should_force_search(raw_user_content)
             temperature = _resolve_temperature(complexity.get("temperature", "balanced"))
             print(f"🎯 智能路由: {complexity.get('reason', '默认')} → 模型={target_model}, thinking={thinking_level}, search={need_search}, temp={temperature}")
         elif AI_BACKEND == "openrouter":
@@ -1256,7 +1459,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             target_model = complexity.get("model", "fast")
             thinking_level = complexity.get("thinking_level", "low")
             route_slot = _resolve_main_route_slot(complexity, thinking_level)
-            need_search = bool(complexity.get("need_search", False)) or should_force_search(router_content)
+            need_search = bool(complexity.get("need_search", False)) or should_force_search(raw_user_content)
             temperature = _resolve_temperature(complexity.get("temperature", "balanced"))
             print(f"🎯 智能路由: {complexity.get('reason', '默认')} → 模型={target_model}, thinking={thinking_level}, search={need_search}, temp={temperature}")
         else:
@@ -1279,9 +1482,15 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             target_model = complexity.get("model", GEMINI_MODEL_FAST)
             thinking_level = complexity.get("thinking_level", "low")
             route_slot = _resolve_main_route_slot(complexity, thinking_level)
-            need_search = bool(complexity.get("need_search", False)) or should_force_search(router_content)
+            need_search = bool(complexity.get("need_search", False)) or should_force_search(raw_user_content)
             temperature = _resolve_temperature(complexity.get("temperature", "balanced"))
             print(f"🎯 智能路由: {complexity.get('reason', '默认')} → 模型={target_model}, thinking={thinking_level}, search={need_search}, temp={temperature}")
+
+        from app.ai.backend import resolve_thinking_for_route
+        thinking_level = resolve_thinking_for_route(AI_BACKEND, target_model, thinking_level)
+
+        if not effective_image_list:
+            complexity["need_image_edit"] = False
 
         # 初始化 AI 卡片（路由已完成，thinkingText 使用模型生成的思考文字）
         thinking_text = complexity.get("thinking_text", "").strip() or "思考中..."
@@ -1290,6 +1499,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             "msgTitle": _BACKEND_TITLES.get(AI_BACKEND, "AI"),
             "thinkingText": thinking_text,
             "msgContent": "Thinking...",
+            "msgButtons": [],
             "isError": "false",
             "flowStatus": "1",
             "config": {"autoLayout": True}
@@ -1308,8 +1518,9 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
 
         print(f"✅ 卡片创建成功，ID: {out_track_id}")
 
-        # ===== 生图分支 =====
-        need_image_gen = complexity.get("need_image_gen", False) if AI_BACKEND != "openclaw" else False
+        # Deprecated：仅 ENABLE_IMAGE_TOOLS=false 时保留预分析生图入口供回滚。
+        use_image_tools = ENABLE_IMAGE_TOOLS and AI_BACKEND in {"gemini", "openai"}
+        need_image_gen = bool(complexity.get("need_image_gen", False)) and AI_BACKEND != "openclaw" and not ENABLE_IMAGE_TOOLS
         if need_image_gen:
             params = complexity.get("image_gen_params", {})
             raw_prompt = params.get("prompt", content)
@@ -1341,28 +1552,41 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                 if not images:
                     raise RuntimeError("生图 API 未返回任何图片")
 
-                # 上传图片到 COS + 生成公网 URL
-                image_urls = []
+                # 上传到当前机器人应用的钉钉媒体空间，避免依赖外部公网 URL。
+                image_media_ids = []
                 for img_bytes in images:
-                    _, url = save_image(img_bytes)
-                    image_urls.append(url)
+                    media_id = await self.card_helper.upload_generated_image(img_bytes)
+                    image_media_ids.append(media_id)
 
                 # 卡片 markdown 展示图片
-                img_markdown = "\n".join(f"![图片{i+1}]({url})" for i, url in enumerate(image_urls))
+                img_markdown = "\n".join(
+                    f"![图片{i + 1}]({media_id})"
+                    for i, media_id in enumerate(image_media_ids)
+                )
                 prompt_display = image_prompt[:500] + ("..." if len(image_prompt) > 500 else "")
                 card_text = f"🎨 `{prompt_display}`\n\n已生成 {len(images)} 张图片 ✨\n\n{img_markdown}"
 
-                await self.card_helper.stream_update(
+                final_update_ok = await self.card_helper.stream_update(
                     out_track_id,
                     card_text,
                     is_finalize=True,
                     is_full=True,
                 )
-                print(f"✅ [生图] 完成，{len(images)} 张已上传 COS")
+                if final_update_ok is False:
+                    raise RuntimeError("钉钉卡片更新失败")
+                print(f"✅ [生图] 完成，{len(images)} 张已上传钉钉媒体")
+
+            except asyncio.CancelledError:
+                await _finalize_cancelled_image(
+                    self.card_helper,
+                    out_track_id,
+                    "图片生成已取消",
+                )
+                raise
 
             except RuntimeError as e:
-                error_msg = str(e)
-                print(f"⚠️ [生图] 业务错误: {error_msg}")
+                error_msg = _safe_image_error(e)
+                print(f"⚠️ [生图] 业务错误（{type(e).__name__}）")
                 if "安全过滤" in error_msg:
                     friendly = "图片生成被安全过滤器拒绝，请调整描述后重试"
                 elif "无法生成" in error_msg:
@@ -1372,7 +1596,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                 await self.card_helper.stream_update(out_track_id, friendly, is_finalize=True, is_full=True)
 
             except Exception as e:
-                print(f"❌ [生图] 异常: {e}")
+                print(f"❌ [生图] 异常（{type(e).__name__}）")
                 await self.card_helper.stream_update(
                     out_track_id,
                     "图片生成失败，请稍后重试 🥲",
@@ -1383,13 +1607,13 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             return  # 跳过正常 AI 流
         # ===== 生图分支结束 =====
 
-        # ===== 改图分支 =====
+        # Deprecated：旧预分析改图分支，仅供 ENABLE_IMAGE_TOOLS=false 回滚。
         # content 为空（只发图片无文字）时，无论路由怎么判断都不触发改图
         need_image_edit = (
-            complexity.get("need_image_edit", False) and bool(content.strip())
+            complexity.get("need_image_edit", False) and bool(raw_user_content.strip()) and not use_image_tools
             if AI_BACKEND not in ("openclaw", "openrouter") else False
         )
-        if need_image_edit and image_data_list:
+        if need_image_edit and effective_image_list:
             edit_prompt = complexity.get("image_gen_params", {}).get("prompt", content) or content
             aspect_ratio = complexity.get("image_gen_params", {}).get("aspect_ratio", "1:1")
             print(f"✏️ [改图] prompt={edit_prompt[:80]}, ratio={aspect_ratio}, backend={IMAGE_BACKEND}")
@@ -1402,7 +1626,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                     content_key="thinkingText",
                 )
                 edited = await edit_image(
-                    image_bytes=image_data_list[0],
+                    image_bytes=effective_image_list[0],
                     prompt=edit_prompt,
                     backend=IMAGE_BACKEND,
                     aspect_ratio=aspect_ratio,
@@ -1410,25 +1634,43 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                 if not edited:
                     raise RuntimeError("改图 API 未返回任何图片")
 
-                _, url = save_image(edited[0])
+                media_id = await self.card_helper.upload_generated_image(edited[0])
                 prompt_display = edit_prompt[:500] + ("..." if len(edit_prompt) > 500 else "")
-                card_text = f"✏️ `{prompt_display}`\n\n已修改图片 ✨\n\n![修改结果]({url})"
-                await self.card_helper.stream_update(
+                card_text = f"✏️ `{prompt_display}`\n\n已修改图片 ✨\n\n![修改结果]({media_id})"
+                final_update_ok = await self.card_helper.stream_update(
                     out_track_id,
                     card_text,
                     is_finalize=True,
                     is_full=True,
                 )
-                print(f"✅ [改图] 完成，已上传 COS")
+                if final_update_ok is False:
+                    raise RuntimeError("钉钉卡片更新失败")
+                print(f"✅ [改图] 完成，已上传钉钉媒体")
+            except asyncio.CancelledError:
+                await _finalize_cancelled_image(
+                    self.card_helper,
+                    out_track_id,
+                    "图片修改已取消",
+                )
+                raise
             except RuntimeError as e:
-                await self.card_helper.stream_update(out_track_id, f"图片修改失败：{e}", is_finalize=True, is_full=True)
+                await self.card_helper.stream_update(
+                    out_track_id,
+                    f"图片修改失败：{_safe_image_error(e)}",
+                    is_finalize=True,
+                    is_full=True,
+                )
             except Exception as e:
-                print(f"❌ [改图] 异常: {e}")
+                print(f"❌ [改图] 异常（{type(e).__name__}）")
                 await self.card_helper.stream_update(out_track_id, "图片修改失败，请稍后重试 🥲", is_finalize=True, is_full=True)
             return  # 跳过正常 AI 流
         # ===== 改图分支结束 =====
 
         full_response = ""
+        generated_media = []
+        image_tools_used = False
+        image_tool_failed = False
+        image_cancelled = False
         full_thinking = ""  # 真实的 thinking 内容
         last_update_time = time.time()
         is_first_chunk = True
@@ -1437,7 +1679,6 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
         search_info = None
 
         sender_name = incoming_message.sender_nick or "User"
-        at_header = f"👋 @{sender_name} \n\n"
 
         # “敲键盘”状态动画（通过 statusText 流式更新模拟，结束后清空）
         stop_typing = asyncio.Event()
@@ -1467,6 +1708,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
 
             typing_task = asyncio.create_task(_typing_loop())
 
+        final_status_written = False
         try:
             # 记录完整 System Prompt（含 Soul）
             sys_msg = next((m["content"] for m in messages if m["role"] == "system"), None)
@@ -1477,8 +1719,11 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             from app.ai.sampling_pipeline import resolve_sampling
             final_temp, final_top_p, override_rec = resolve_sampling(session_key, temperature)
 
-            # 统一后端入口
+            # 统一后端入口：钉钉保持 conversation_id="" 以禁用 previous_response_id，
+            # 另传脱敏 cache_session_id 供 OpenAI prompt_cache_key 与 sub2api 粘性路由使用。
             from app.ai.backend import create_backend_stream
+            from app.ai.prompt_cache import build_cache_session_key
+            cache_session_id = build_cache_session_key(BOT_ID, session_key)
             stream = create_backend_stream(
                 messages,
                 target_model=target_model,
@@ -1487,13 +1732,37 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                 temperature=final_temp,
                 top_p=final_top_p,
                 route_slot=route_slot,
-                conversation_id=conversation_id,
+                conversation_id=conversation_id if use_openclaw_backend else "",
+                cache_session_id=cache_session_id,
                 sender_id=incoming_message.sender_id,
                 sender_nick=sender_name,
-                image_data_list=image_data_list if image_data_list else None,
+                image_data_list=effective_image_list or None,
+                enable_image_tools=use_image_tools,
+                image_tool_inputs=effective_image_list or None,
             )
 
             async for chunk in stream:
+                if "image_tool" in chunk:
+                    image_tools_used = True
+                    state = chunk["image_tool"].get("state")
+                    if state == "started":
+                        await self.card_helper.stream_update(out_track_id, "正在生成或修改图片…", content_key="thinkingText")
+                    elif state == "failed":
+                        image_tool_failed = True
+                    continue
+                if "generated_images" in chunk:
+                    image_tools_used = True
+                    for image in chunk["generated_images"]:
+                        try:
+                            media = await self.card_helper.upload_generated_image(image)
+                            if not isinstance(media, str) or not media.startswith("@"):
+                                raise RuntimeError("钉钉媒体上传失败")
+                            generated_media.append(media)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            image_tool_failed = True
+                    continue
                 # 处理使用统计
                 if "usage" in chunk:
                     usage_info = chunk["usage"]
@@ -1516,7 +1785,13 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                         keep_newlines=True,
                     )
                     print(f"❌ {error_text}")
-                    await self.card_helper.stream_update(out_track_id, f"❌ **API 请求失败**\n\n{error_text}", is_finalize=True, content_key="msgContent")
+                    error_body = f"❌ **API 请求失败**\n\n{error_text}"
+                    if generated_media:
+                        image_markdown = "\n\n".join(f"![生成图片{index}]({media_id})" for index, media_id in enumerate(generated_media, 1))
+                        error_body = f"图片已生成，但后续回复失败：{error_text}\n\n{image_markdown}"
+                    await self.card_helper.stream_update(out_track_id, error_body, is_finalize=True, content_key="msgContent")
+                    if image_tools_used:
+                        final_status_written = bool(await self.card_helper.update_card(out_track_id, {"msgContent": error_body, "thinkingText": "", "flowStatus": "3", "isError": "true"}))
                     return
 
                 # 处理 thinking 开始/结束标记
@@ -1532,7 +1807,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                 if thinking_delta:
                     full_thinking += thinking_delta
                     # 构造显示内容：thinking + 正式回复
-                    display_content = self._build_display_content(full_thinking, full_response, is_thinking=True)
+                    display_content = self._build_display_content(full_thinking, full_response, is_thinking=True, members=dws_bundle.members)
                     await self._update_card_throttled(out_track_id, display_content, last_update_time, is_first_chunk)
                     if is_first_chunk:
                         is_first_chunk = False
@@ -1546,7 +1821,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                     full_response += content_delta
 
                     # 构造显示内容
-                    display_content = self._build_display_content(full_thinking, full_response, is_thinking=False)
+                    display_content = self._build_display_content(full_thinking, full_response, is_thinking=False, members=dws_bundle.members)
                     if not display_content:
                         continue
 
@@ -1563,6 +1838,9 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                         last_update_time = current_time
 
             print(f"✅ 流式响应结束，总长度: {len(full_response)}, thinking: {len(full_thinking)}")
+            stop_typing.set()
+            if typing_task:
+                await asyncio.shield(typing_task)
 
             # 记录使用统计
             if USE_STATS and usage_info:
@@ -1584,7 +1862,8 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
 
             # If the model produced an image generation result block, send image back to the same
             # conversation (single chat or group) as a native picture message.
-            cleaned_text, image_gen_payload = _extract_image_gen_json_block(clean_response)
+            # Deprecated：旧 OpenClaw JSON 图片协议，不再解析 GPT/Gemini 自由文本为本地文件操作。
+            cleaned_text, image_gen_payload = _extract_image_gen_json_block(clean_response) if use_openclaw_backend else (clean_response, None)
             sent_image_ok = False
             image_send_error = ""
             if image_gen_payload and isinstance(image_gen_payload.get("images"), list):
@@ -1666,6 +1945,17 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                     card_response = "🙂"
                     history_response = "🙂"
 
+            card_response, _ = resolve_mentions(card_response, dws_bundle.members, card=True)
+            history_response, _ = resolve_mentions(history_response, dws_bundle.members)
+            if generated_media:
+                card_response += "\n\n" + "\n\n".join(f"![生成图片{index}]({media})" for index, media in enumerate(generated_media, 1))
+            if image_tool_failed:
+                failure_text = "图片生成、修改或上传失败，请稍后重试。"
+                card_response = (card_response + "\n\n" + failure_text) if generated_media else failure_text
+
+            if AI_BACKEND in {"gemini", "openrouter"} and usage_info and usage_info.get("thinking_level"):
+                thinking_level = usage_info["thinking_level"]
+
             # 构建状态栏：只有 thinking 时才显示摘要，避免重复显示内容
             status_text = ""
             if full_thinking:
@@ -1673,7 +1963,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                 thinking_brief = full_thinking[:80].replace("\n", " ").strip()
                 if len(full_thinking) > 80:
                     thinking_brief += "..."
-                status_text = f"<font color='#aaaaaa' size='2'>🧠 {thinking_brief}</font>"
+                status_text = f"<font color='#1f2329' size='2'>🧠 {thinking_brief}</font>"
             # 没有 thinking 时不显示摘要，避免与主内容重复
 
             # 显示模型、thinking level 和联网状态
@@ -1682,7 +1972,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             from app.ai.backend import should_show_search_icon
             if AI_BACKEND == "openclaw":
                 search_icon = "🌐" if should_show_search_icon(search_info) else ""
-                status_text += f"\n\n<font color='#808080' size='2'>🧠 {thinking_level} {search_icon}</font>"
+                status_text += f"\n\n<font color='#1f2329' size='2'>🧠 {thinking_level} {search_icon}</font>"
             else:
                 model_status = _build_model_status(usage_info, target_model)
                 search_icon = "🌐" if should_show_search_icon(search_info) else ""
@@ -1693,59 +1983,16 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                     _top_p_part = f" | top_p={final_top_p:.2f}⚙️"
                 else:
                     _top_p_part = " | top_p=default"
-                status_text += f"\n\n<font color='#808080' size='2'>{model_status} | 🧠 {thinking_level} | t={_display_temp:.1f}{_temp_marker}{_top_p_part} {search_icon}</font>"
+                status_text += f"\n\n<font color='#1f2329' size='2'>{model_status} | 🧠 {thinking_level} | t={_display_temp:.1f}{_temp_marker}{_top_p_part} {search_icon}</font>"
 
-            buttons = [
-                {
-                    "text": "🧹 清空",
-                    "color": "grey", 
-                    "event": {
-                        "type": "openUrl",
-                        "params": {"url": "dtmd://dingtalkclient/sendMessage?content=🧹 清空记忆"}
-                    }
-                },
-                {
-                    "text": "🔄 重试",
-                    "color": "blue", 
-                    "event": {
-                        "type": "openUrl",
-                        "params": {"url": "dtmd://dingtalkclient/sendMessage?content=" + (raw_user_content or "重试")}
-                    }
-                },
-                {
-                    "text": "📝 总结",
-                    "color": "grey",
-                    "event": {
-                        "type": "openUrl",
-                        "params": {"url": "dtmd://dingtalkclient/sendMessage?content=📝 总结摘要"}
-                    }
-                },
-                {
-                    "text": "🇬🇧 翻译",
-                    "color": "grey",
-                    "event": {
-                        "type": "openUrl",
-                        "params": {"url": "dtmd://dingtalkclient/sendMessage?content=🇬🇧 翻译成英文"}
-                    }
-                }
-            ]
-            
-            final_content = at_header + card_response
-
-            # 记录历史：现在同时保存用户消息和助手消息
-            sender_nick = incoming_message.sender_nick or "User"
-            history_content = raw_user_content
-            if dws_bundle.quote_history_prefix and not history_content.startswith("[引用"):
-                history_content = f"{dws_bundle.quote_history_prefix}{history_content}".strip()
-            if image_data_list:
-                history_content += f" [图片x{len(image_data_list)}]"
-            # Store the cleaned response so we don't persist base64 blobs.
-            update_history(
-                session_key,
-                user_msg=history_content,
-                assistant_msg=history_response,
-                sender_nick=sender_nick,
+            final_content = card_response
+            card_body_draft = None if image_tools_used else prepare_card_body(
+                corp_id=dws_bundle.corp_id, conversation_id=conversation_id,
+                sender_id=dws_bundle.bot_sender_id,
+                out_track_id=out_track_id, body=history_response,
             )
+            if card_body_draft is not None:
+                status_text += f"\n\n<font color='#1f2329' size='2'>{card_body_draft.footer}</font>"
 
             # Soul 自主进化（异步后台，不阻塞响应）
             try:
@@ -1753,50 +2000,52 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             except Exception as error:
                 print(f"⚠️ [Soul进化] 调度失败: {safe_error_summary(error, 'soul')}")
             
-            await self.card_helper.stream_update(
+            stream_final_ok = await self.card_helper.stream_update(
                 out_track_id,
                 final_content,
                 is_finalize=True,
                 content_key="msgContent"
             )
+            if image_tools_used and stream_final_ok is False:
+                raise RuntimeError("钉钉卡片更新失败")
             
             update_data = {
                 "msgTitle": {"gemini": "Gem AI", "openclaw": "Claw AI", "openai": "AI"}.get(AI_BACKEND, "AI"),
                 "thinkingText": "",
                 "msgContent": final_content,
-                "isError": "false",
+                "isError": "true" if image_tool_failed else "false",
                 "statusText": status_text,
-                "msgButtons": buttons,
+                "msgButtons": [],
                 "flowStatus": "3",
                 "config": {"autoLayout": True}
             }
             print(f"🔄 正在全量更新卡片: keys={list(update_data.keys())}")
 
             success = await self.card_helper.update_card(out_track_id, update_data)
+            final_status_written = bool(success)
             
             if not success:
-                print("⚠️ 全量更新失败，启用兜底方案：拼接按钮到正文")
-                buttons_md = (
-                    "\n\n"
-                    "[🧹 清空](dtmd://dingtalkclient/sendMessage?content=🧹 清空记忆) | "
-                    "[🔄 重试](dtmd://dingtalkclient/sendMessage?content=" + (raw_user_content or "重试") + ") | "
-                    "[📝 总结](dtmd://dingtalkclient/sendMessage?content=📝 总结摘要) | "
-                    "[🇬🇧 翻译](dtmd://dingtalkclient/sendMessage?content=🇬🇧 翻译成英文)"
-                )
+                print("⚠️ 全量更新失败，尝试将状态栏追加到正文")
                 if status_text:
                     final_content += "\n\n---\n" + status_text
-                final_content += buttons_md
                 
-                await self.card_helper.stream_update(
+                fallback_success = await self.card_helper.stream_update(
                     out_track_id,
                     final_content,
                     is_finalize=True,
                     content_key="msgContent"
                 )
+                success = bool(fallback_success)
+
+            if success and card_body_draft is not None:
+                await confirm_card_body(card_body_draft)
             
             print(f"✅ [DingTalk Stream] AI 卡片流式响应完成")
 
         except asyncio.CancelledError:
+            if image_tools_used:
+                image_cancelled = True
+                await _finalize_cancelled_image(self.card_helper, out_track_id, "图片处理已取消")
             raise
         except Exception as error:
             error_msg = f"系统异常: {safe_error_summary(error, 'provider')}"
@@ -1812,22 +2061,25 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                 pass
         finally:
             stop_typing.set()
-            if typing_task:
-                try:
-                    await asyncio.wait_for(typing_task, timeout=1.0)
-                except Exception:
-                    pass
-            # 清空打字状态，避免残留
             try:
-                await self.card_helper.stream_update(
-                    out_track_id,
-                    "",
-                    is_finalize=False,
-                    is_full=True,
-                    content_key="statusText",
-                )
-            except Exception:
-                pass
+                if typing_task:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(typing_task), timeout=1.0)
+                    except Exception:
+                        pass
+            finally:
+                # 成功卡片保留正式状态栏；取消动画等待也必须尝试清理未完成状态。
+                if not final_status_written and not image_cancelled:
+                    try:
+                        await self.card_helper.stream_update(
+                            out_track_id,
+                            "",
+                            is_finalize=False,
+                            is_full=True,
+                            content_key="statusText",
+                        )
+                    except Exception:
+                        pass
 
     async def process_buffered_messages(self, buffer_key):
         try:
@@ -1836,11 +2088,14 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             print(f"⏹️ 定时器被取消（缓冲 {buffer_key[-8:]}），消息已合并到新缓冲区")
             return
 
-        # 获取或创建会话锁（在 sleep 之前检查，避免重复处理）
-        if buffer_key not in session_locks:
-            session_locks[buffer_key] = asyncio.Lock()
+        pending = message_buffer.get(buffer_key)
+        if pending is None:
+            return
+        conversation_id = pending["incoming_message"].conversation_id or buffer_key
+        conversation_lock = self.proactive_conversation_lock(conversation_id)
 
-        async with session_locks[buffer_key]:
+        # 缓冲仍按用户合并；处理按机器人和会话串行，拿锁后才读取上下文。
+        async with conversation_lock:
             # 再次检查，防止在等待锁期间被其他任务处理
             if buffer_key not in message_buffer:
                 print(f"⚠️ 缓冲区已被其他任务处理: {buffer_key[-8:]}")
@@ -1897,12 +2152,36 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                     at_user_ids,
                     image_list,
                     group_info,
-                    incoming_messages=incoming_messages,
-                    current_message_ids=message_ids,
+                    buffered_context=BufferedTurnContext(incoming_messages, message_ids, at_user_ids, group_info),
                 )
             finally:
                 # 清除正在处理标记
                 processing_sessions.discard(buffer_key)
+
+    async def _sync_dws_for_command(self, incoming_message, conversation_id: str, session_key: str, pull_group_messages: bool = False) -> bool:
+        expected = [DWS_EXPECTED_CORP_ID, getattr(incoming_message, "chatbot_corp_id", "")]
+        corp = await check_dws_corp_access(expected_corp_ids=expected)
+        if corp.corp_mismatch_error:
+            self.reply_markdown("dws 企业不一致错误", corp.corp_mismatch_error, incoming_message)
+            return False
+        return True
+
+    async def _read_dws_command_history(self, incoming_message, conversation_id, session_key, *, resume=False):
+        from app.clear_cutoff import get_cutoff
+        bundle = await fetch_dws_context_bundle(
+            conversation_id=conversation_id,
+            is_group=getattr(incoming_message, "conversation_type", None) == "2",
+            incoming_messages=[incoming_message],
+            current_message_ids=[getattr(incoming_message, "message_id", "") or ""],
+            raw_user_content="", history_messages=[],
+            cutoff_at=None if resume else get_cutoff(session_key), dws_only=True,
+            use_history_cache_anchor=False,
+        )
+        error = bundle.corp_mismatch_error or bundle.context_error
+        if error:
+            self.reply_markdown("dws 会话读取失败", error, incoming_message)
+            return None
+        return bundle.merged_history
 
     async def process(self, callback: dingtalk_stream.CallbackMessage):
         try:
@@ -1952,6 +2231,7 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                             image_data_list.append(img_data)
                         await asyncio.sleep(0.5)
             elif msg_type in {"audio", "file"}:
+                # Deprecated：语音 / 直接文件消息仍保留旧 OpenClaw Tools 入口，尚未迁移至 dws。
                 # dingtalk_stream SDK 未内置解析 audio/file，content 会落在 extensions["content"]
                 raw_content = incoming_message.extensions.get("content")
                 if not isinstance(raw_content, dict):
@@ -2007,8 +2287,14 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                             summary = tool_res.get("summary") if isinstance(tool_res, dict) else None
                         content = (summary or "").strip() or f"已收到文件：{file_name}，但解析失败，请稍后重试。"
             
+            content = content.strip()
             if not content and not image_data_list:
-                return AckMessage.STATUS_OK, 'OK'
+                if msg_type in {"text", "richText"} and incoming_message.is_in_at_list:
+                    content = ("用户本轮只 @ 了你，没有附加文字。请根据当前可见的群聊上下文自然接话，"
+                               "优先回应最近尚未解决的问题或被引用的消息；如果没有足够上下文，简短询问用户需要什么帮助。"
+                               "不要猜测已清空或未读取到的内容。")
+                else:
+                    return AckMessage.STATUS_OK, 'OK'
 
             sender_id = incoming_message.sender_staff_id or incoming_message.sender_id
             conversation_id = incoming_message.conversation_id
@@ -2023,8 +2309,6 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                 should_reply = True
             
             if not should_reply:
-                sender_nick = incoming_message.sender_nick or "User"
-                update_history(session_key, content if content else "[图片]", assistant_msg=None, sender_nick=sender_nick)
                 return AckMessage.STATUS_OK, 'OK'
 
             at_users = incoming_message.at_users or []
@@ -2039,6 +2323,13 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
             if sender_id and sender_id not in at_user_ids:
                 at_user_ids.append(sender_id)
 
+            is_guarded_command = (content in {"/since", "/resume", "/clear", "清空上下文", "🧹 清空记忆", "/stats", "📊 统计", "/soul"}
+                                  or content.startswith(("/soul ", "/temp", "/top_p", "/sample")))
+            if is_guarded_command:
+                pull_group_messages = content in {"/since", "/resume", "/soul evolve"}
+                if not await self._sync_dws_for_command(incoming_message, conversation_id, session_key, pull_group_messages=pull_group_messages):
+                    return AckMessage.STATUS_OK, 'OK'
+
             if content == "/help":
                 from app.help_text import render_help
                 self.reply_markdown("命令帮助", render_help(), incoming_message)
@@ -2046,19 +2337,22 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
 
             if content == "/since":
                 from app.context_inspector import render_since
-                self.reply_markdown("上下文起点", render_since(session_key), incoming_message)
+                history = await self._read_dws_command_history(incoming_message, conversation_id, session_key)
+                if history is not None:
+                    self.reply_markdown("上下文起点", render_since(session_key, history=history), incoming_message)
                 return AckMessage.STATUS_OK, 'OK'
 
             if content == "/resume":
                 from app.clear_cutoff import reset_cutoff
-                from app.agent_history import get_history_for_current_agent
                 from app.config import MAX_HISTORY_LENGTH
+                history = await self._read_dws_command_history(incoming_message, conversation_id, session_key, resume=True)
+                if history is None:
+                    return AckMessage.STATUS_OK, 'OK'
                 reset_cutoff(session_key)
                 # 此时已无 cutoff，读到的是全部可见历史；提取最早时间戳告诉用户
-                history = get_history_for_current_agent(session_key, limit=MAX_HISTORY_LENGTH)
                 first_ts = next((m.get("timestamp") for m in history if m.get("timestamp")), None)
                 if first_ts:
-                    msg = (f"♻️ 已恢复 {BOT_ID} 的完整上下文\n"
+                    msg = (f"♻️ 已恢复 {BOT_ID} 的 dws 近期上下文\n"
                            f"现在最早可见: `{first_ts}`（共 {len(history)} 条）")
                 else:
                     msg = f"♻️ 已恢复 {BOT_ID} 的完整上下文\n暂无任何历史消息"
@@ -2101,8 +2395,9 @@ class GeminiBotHandler(dingtalk_stream.ChatbotHandler):
                     old_soul = _load_soul(conversation_id)
                     # 重置冷却，加载历史（按 cutoff 过滤，与主 AI 流一致）
                     _evolve_timestamps.pop(conversation_id, None)
-                    from app.agent_history import get_history_for_current_agent
-                    history = get_history_for_current_agent(session_key)
+                    history = await self._read_dws_command_history(incoming_message, conversation_id, session_key)
+                    if history is None:
+                        return AckMessage.STATUS_OK, 'OK'
                     await _maybe_evolve_soul(conversation_id, history, "")
                     new_soul = _load_soul(conversation_id)
                     if new_soul.strip() != old_soul.strip():

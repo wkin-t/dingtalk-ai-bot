@@ -2,7 +2,7 @@
 """
 智能路由模块 - 从 dingtalk_bot.py 抽取
 """
-from app.config import GEMINI_MODEL_FAST, DEFAULT_MODEL
+from app.config import GEMINI_MODEL_FAST, DEFAULT_MODEL, MODEL_LITE
 
 # 复杂度关键词
 COMPLEX_KEYWORDS = [
@@ -44,12 +44,42 @@ FORCE_SEARCH_KEYWORDS = [
     "最新", "今天", "现在", "当前", "实时", "新闻", "股价", "天气",
 ]
 
+# 各后端路由 prompt 共享的表情包免误触生图提示，避免多处硬编码漂移
+ROUTER_IMAGE_GEN_FALSE_HINT = (
+    '注意：讨要现成表情包、梗图或斗图如"来张表情包"、"发个熊猫头/鲁迅梗图"属于聊天配图，必须设为 false'
+)
+
 
 def should_force_search(content: str) -> bool:
     """判断用户是否显式要求或明显需要实时搜索。"""
     content_lower = (content or "").lower()
-    return any(keyword in content_lower for keyword in FORCE_SEARCH_KEYWORDS)
+    # 路由输入可能附带历史消息；如果调用方保留了明确的当前消息分隔符，
+    # 只读取分隔符后的当前发言，不能让历史中的“天气/新闻/当前”触发搜索。
+    current_marker = "[当前用户消息]"
+    if current_marker in content_lower:
+        content_lower = content_lower.rsplit(current_marker, 1)[1]
 
+    # 否定意图优先于关键词命中，避免“不要联网搜索/无需查最新消息”被误判。
+    search_negations = (
+        "不要联网",
+        "不需要联网",
+        "无需联网",
+        "不用联网",
+        "别联网",
+        "不要搜索",
+        "不需要搜索",
+        "无需搜索",
+        "不用搜索",
+        "别搜索",
+        "不要查",
+        "不需要查",
+        "无需查",
+        "不用查",
+        "别查",
+    )
+    if any(phrase in content_lower for phrase in search_negations):
+        return False
+    return any(keyword in content_lower for keyword in FORCE_SEARCH_KEYWORDS)
 
 def analyze_complexity_unified(content: str, has_images: bool = False) -> dict:
     """
@@ -74,15 +104,17 @@ def analyze_complexity_unified(content: str, has_images: bool = False) -> dict:
 
     # 默认值
     model = GEMINI_MODEL_FAST
+    route_slot = "fast"
     thinking_level = "low"
     reason = "普通问题"
 
     # 1. 检查是否是简单问候/闲聊
-    if content_len < 20:
+    if content_len < 20 and not has_images:
         for kw in SIMPLE_KEYWORDS:
             if kw in content_lower:
                 return {
-                    "model": GEMINI_MODEL_FAST,
+                    "model": MODEL_LITE,
+                    "route_slot": "lite",
                     "thinking_level": "minimal",
                     "reason": "简单问候"
                 }
@@ -99,12 +131,14 @@ def analyze_complexity_unified(content: str, has_images: bool = False) -> dict:
     # 超复杂问题 → Pro + high
     if pro_count >= 2 or (pro_count >= 1 and complex_count >= 3):
         model = DEFAULT_MODEL
+        route_slot = "pro"
         thinking_level = "high"
         reason = f"深度推理 (Pro关键词={pro_count}, 复杂={complex_count})"
 
     # 复杂问题 + 长文本 → Pro + high
     elif complex_count >= 4 and content_len > 300:
         model = DEFAULT_MODEL
+        route_slot = "pro"
         thinking_level = "high"
         reason = f"复杂长文 (关键词={complex_count}, 长度={content_len})"
 
@@ -142,6 +176,7 @@ def analyze_complexity_unified(content: str, has_images: bool = False) -> dict:
 
     return {
         "model": model,
+        "route_slot": route_slot,
         "thinking_level": thinking_level,
         "need_search": should_force_search(content),
         "reason": reason

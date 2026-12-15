@@ -1,5 +1,5 @@
 """验证 Gemini SDK 对 SSE 心跳及数据帧的兼容处理。"""
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import aiohttp
 import httpx
@@ -35,9 +35,12 @@ async def test_async_httpx_stream_ignores_sse_keepalive():
 @pytest.mark.asyncio
 async def test_async_aiohttp_stream_ignores_sse_keepalive():
     response = MagicMock(spec=aiohttp.ClientResponse)
-    response.content.readline = AsyncMock(side_effect=[
-        b': keep-alive\n', b'\n', b'data: {"value": 1}\n', b'\n', b''
-    ])
+
+    async def iter_any():
+        for chunk in [b': keep-alive\n', b'\n', b'data: {"value": 1}\n', b'\n']:
+            yield chunk
+
+    response.content.iter_any = iter_any
     stream = _api_client.HttpResponse({}, response_stream=response)
     assert [event async for event in stream._aiter_response_stream()] == ['{"value": 1}']
     response.release.assert_called_once()

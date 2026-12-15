@@ -73,7 +73,7 @@ DINGTALK_TOKEN_EARLY_REFRESH_SEC = max(
     _get_int("DINGTALK_TOKEN_EARLY_REFRESH_SEC", 120),
 )
 
-# 企业微信机器人配置 (新)
+# Deprecated（2026-07-08 起）：企业微信机器人配置，仅保留旧接入兼容。
 WECOM_BOT_WEBHOOK_KEY = os.getenv("WECOM_BOT_WEBHOOK_KEY", "")
 WECOM_BOT_WEBHOOK_URL = os.getenv("WECOM_BOT_WEBHOOK_URL", "")
 WECOM_BOT_TOKEN = os.getenv("WECOM_BOT_TOKEN", os.getenv("WECOM_TOKEN", ""))
@@ -90,14 +90,14 @@ WECOM_BOT_STREAM_STYLE = os.getenv("WECOM_BOT_STREAM_STYLE", "stream").strip().l
 if WECOM_BOT_STREAM_STYLE not in {"stream", "stream_with_template_card"}:
     WECOM_BOT_STREAM_STYLE = "stream"
 
-# 企业微信应用配置 (兼容旧配置，逐步废弃)
+# Deprecated：企业微信旧应用配置，仅保留兼容。
 WECOM_CORP_ID = os.getenv("WECOM_CORP_ID", "")
 WECOM_AGENT_ID = os.getenv("WECOM_AGENT_ID", "")
 WECOM_SECRET = os.getenv("WECOM_SECRET", "")
 WECOM_TOKEN = os.getenv("WECOM_TOKEN", WECOM_BOT_TOKEN)
 WECOM_ENCODING_AES_KEY = os.getenv("WECOM_ENCODING_AES_KEY", WECOM_BOT_ENCODING_AES_KEY)
 
-# platform 选择: dingtalk | wecom | both
+# platform 选择：dingtalk；wecom / both 为 Deprecated 兼容选项。
 PLATFORM = os.getenv("PLATFORM", "dingtalk")
 
 # 代理设置 (优先读取环境变量)
@@ -126,7 +126,7 @@ HTTP_PROXY_URL = os.getenv("HTTP_PROXY_URL", "http://127.0.0.1:1087")
 # httpx 支持 socks5 但需要 httpx[socks] 依赖
 HTTPX_PROXY = SOCKS_PROXY.replace("socks5h://", "socks5://")
 
-# OpenClaw Gateway 配置
+# Deprecated：OpenClaw Gateway 配置；以下 Gateway、群路由与 Tools 配置仅保留旧部署兼容。
 OPENCLAW_GATEWAY_URL = os.getenv("OPENCLAW_GATEWAY_URL", "ws://openclaw-gateway:18789")
 OPENCLAW_GATEWAY_TOKEN = os.getenv("OPENCLAW_GATEWAY_TOKEN", "")
 OPENCLAW_AGENT_ID = os.getenv("OPENCLAW_AGENT_ID", "default")
@@ -170,7 +170,7 @@ OPENCLAW_VISION_TOOL_NAME = os.getenv("OPENCLAW_VISION_TOOL_NAME", "vision").str
 
 def get_agent_for_conversation(conversation_id: str) -> str | None:
     """
-    根据钉钉 conversationId 获取对应的 OpenClaw agent ID
+    Deprecated：旧 OpenClaw 群路由；当前 dws 会话不使用此映射。
 
     严格路由模式（推荐）：
     - 当群 conversationId 在 OPENCLAW_GROUP_AGENT_MAPPING 中有映射时，返回对应 agent
@@ -204,9 +204,9 @@ def get_agent_for_conversation(conversation_id: str) -> str | None:
 AI_BACKEND = os.getenv("AI_BACKEND", "gemini")
 
 def _auto_image_backend() -> str:
-    """按 OPENAI_IMAGE_MODEL 名称自动推断生图后端。
-    sub2api 的 Gemini 渠道不支持 /v1/images/generations（inline_data 无法转 OpenAI 格式），
-    因此 Gemini/Imagen 模型走 google-genai SDK 直连，GPT 模型走 sub2api images 端口。
+    """Deprecated：旧预分析图片入口按 OPENAI_IMAGE_MODEL 名称推断后端。
+    Gemini 图片模型走原生 generate_content 协议；Imagen 保留 Google 直连，
+    GPT 图片模型走 OpenAI Images 接口。模型变量与协议路径由 image_gen 分别处理。
     可通过 IMAGE_BACKEND 环境变量显式覆盖。
     """
     explicit = os.getenv("IMAGE_BACKEND")
@@ -217,7 +217,9 @@ def _auto_image_backend() -> str:
         return "gemini"
     return "openai"
 
+# Deprecated：预分析图片分支的后端选择；新图片工具按 Gemini/GPT 协议固定后端。
 IMAGE_BACKEND = _auto_image_backend()
+ENABLE_IMAGE_TOOLS = _get_bool("ENABLE_IMAGE_TOOLS", True)
 
 # Bot 实例标识 (多 bot 共存时区分消息来源)
 BOT_ID = os.getenv("BOT_ID", AI_BACKEND)
@@ -225,8 +227,8 @@ BOT_NAME = os.getenv("BOT_NAME", "")  # 显示名称，不设则按后端 + 实�
 
 # 上下文配置
 MAX_HISTORY_LENGTH = int(os.getenv("MAX_HISTORY_LENGTH", 50)) # 发送给 Gemini 的最大条数
-MAX_STORAGE_LENGTH = int(os.getenv("MAX_STORAGE_LENGTH", 1000)) # 本地存储的最大条数
-HISTORY_TTL = 3600 * 24 * 7 # 本地存储保留 7 天
+MAX_STORAGE_LENGTH = int(os.getenv("MAX_STORAGE_LENGTH", 1000)) # Deprecated：仅供旧对话历史存储。
+HISTORY_TTL = 3600 * 24 * 7 # Deprecated：仅供旧对话历史过期处理。
 
 # Google Endpoint
 GOOGLE_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
@@ -265,6 +267,34 @@ MODEL_ROUTER = os.getenv("MODEL_ROUTER", _md["router"])  # 路由分析 / soul �
 MODEL_LITE   = os.getenv("MODEL_LITE",   _md["lite"])    # lite 档（简单问候）
 MODEL_FAST   = os.getenv("MODEL_FAST",   _md["fast"])    # fast 档（日常问答）
 MODEL_PRO    = os.getenv("MODEL_PRO",    _md["pro"])     # pro 档（复杂推理）
+
+
+def _get_thinking_level_overrides() -> dict:
+    """拒绝非法能力配置，避免拼错档位后静默改变调用预算。"""
+    message = "THINKING_LEVEL_OVERRIDES 必须是模型名到非空、有序、无重复合法思考档位列表的 JSON 对象"
+    try:
+        overrides = json.loads(os.getenv("THINKING_LEVEL_OVERRIDES", "{}"))
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    levels = ("none", "low", "medium", "high", "xhigh", "max")
+    if not isinstance(overrides, dict):
+        raise ValueError(message)
+    for model, supported in overrides.items():
+        if not isinstance(model, str) or not model.strip() or not isinstance(supported, list) or not supported:
+            raise ValueError(message)
+        if any(not isinstance(level, str) or level not in levels for level in supported):
+            raise ValueError(message)
+        if supported != sorted(set(supported), key=levels.index):
+            raise ValueError(message)
+    return overrides
+
+
+THINKING_LEVEL_OVERRIDES = _get_thinking_level_overrides()
+# 路由模型可与 lite 不同；未显式声明时由客户端识别已知支持深度字段的家族。
+OPENAI_ROUTER_SUPPORTS_REASONING = (
+    _get_bool("OPENAI_ROUTER_SUPPORTS_REASONING", False)
+    if os.getenv("OPENAI_ROUTER_SUPPORTS_REASONING") is not None else None
+)
 
 # Vertex fallback 模型名仅作为显式 route slot 的可选 override；空值沿用主模型名。
 MODEL_ROUTER_FALLBACK = os.getenv("MODEL_ROUTER_FALLBACK", "").strip()
@@ -345,13 +375,58 @@ ENABLE_THINKING = os.getenv("ENABLE_THINKING", "true").lower() == "true"
 
 # 是否启用 Google Search (让 AI 自动搜索实时信息)
 ENABLE_SEARCH = os.getenv("ENABLE_SEARCH", "true").lower() == "true"
+# Deprecated：旧 Gemini 搜索摘要注入仅保留兼容回滚，默认 none；当前优先使用后端原生搜索。
 SEARCH_FALLBACK_PROVIDER = os.getenv("SEARCH_FALLBACK_PROVIDER", "none").strip().lower()
 
 # 多 agent 角色重塑 + cache + 采样改造 feature flags
-ENABLE_CACHE_BLOCKS    = _get_bool("ENABLE_CACHE_BLOCKS", True)       # B: system prompt 分块 cache
+ENABLE_CACHE_BLOCKS    = _get_bool("ENABLE_CACHE_BLOCKS", True)       # B: system prompt + 历史尾部分块 cache
 ENABLE_TOP_P_PIPELINE  = _get_bool("ENABLE_TOP_P_PIPELINE", True)     # C: top_p 贯穿到各 backend
 ENABLE_ROLE_REWRITE    = _get_bool("ENABLE_ROLE_REWRITE", True)       # A: 其他 bot 的 assistant 消息转 user
 ENABLE_SAMPLE_OVERRIDE = _get_bool("ENABLE_SAMPLE_OVERRIDE", True)    # D: /temp /top_p 手动覆盖
+
+def resolve_default_history_cache_anchor_ttl_seconds(
+    ai_backend: str | None = None,
+    *,
+    models: tuple[str, ...] | None = None,
+    bot_id: str | None = None,
+) -> int:
+    """按后端、主模型家族与容器身份推断历史锚定默认 TTL（秒），贴合上游 Prompt Cache 寿命。
+
+    线上实测缓存衰减边界：
+    - Antigravity/Anthropic Claude 及 OpenRouter ephemeral 缓存约 5 分钟（>5m 跌至 0%）→ 默认 300s；
+    - Gemini (Vertex) 与 OpenAI 缓存有效窗口约 30 分钟 → 默认 1800s。
+    """
+    backend = (AI_BACKEND if ai_backend is None else str(ai_backend)).strip().lower()
+    if backend in {"openrouter", "anthropic", "claude"}:
+        return 300
+    candidate_models = (MODEL_PRO, MODEL_FAST, MODEL_LITE) if models is None else models
+    for raw_model in candidate_models:
+        model_lower = str(raw_model or "").strip().lower()
+        if not model_lower:
+            continue
+        if model_lower.startswith("anthropic/") or "claude" in model_lower:
+            return 300
+    resolved_bot_id = (
+        BOT_ID
+        if (bot_id is None and ai_backend is None and models is None)
+        else str(bot_id or "")
+    ).strip().lower()
+    if resolved_bot_id in {"anthropic", "claude", "openrouter"}:
+        return 300
+    return 1800
+
+
+# Prompt Cache 历史前缀迟滞锚定：命中锚点时在 [MAX_HISTORY_LENGTH, MAX_HISTORY_LENGTH + stride] 内只追加不弹头
+# 未显式设置 HISTORY_CACHE_ANCHOR_TTL_SECONDS 时按后端/模型自动对齐上游缓存寿命（Claude/OpenRouter 300s，Gemini/OpenAI 1800s）
+ENABLE_HISTORY_CACHE_ANCHOR = _get_bool("ENABLE_HISTORY_CACHE_ANCHOR", True)
+HISTORY_CACHE_ANCHOR_STRIDE = max(0, _get_int("HISTORY_CACHE_ANCHOR_STRIDE", 20))
+HISTORY_CACHE_ANCHOR_TTL_SECONDS = max(
+    60,
+    _get_int(
+        "HISTORY_CACHE_ANCHOR_TTL_SECONDS",
+        resolve_default_history_cache_anchor_ttl_seconds(),
+    ),
+)
 
 # 全自主搜索：fast/pro 档始终给原生支持搜索的路径挂搜索工具，由模型自决是否搜索
 # （挂工具本身不产生搜索费用，模型实际搜了才计费）。false 回到路由 need_search 关键词门控。
@@ -362,6 +437,17 @@ SEARCH_AUTONOMOUS = _get_bool("SEARCH_AUTONOMOUS", True)
 CARD_TEMPLATE_ID = os.getenv("CARD_TEMPLATE_ID", "ea2d035e-20fe-447d-9fbf-c04658772b24.schema")
 
 # 钉钉主动推送 API
+# 主动群聊只有在管理员显式启用并绑定企业时运行；默认安装不会向群主动发言。
+PROACTIVE_CHAT_ENABLED = _get_bool("PROACTIVE_CHAT_ENABLED", False)
+PROACTIVE_CHAT_CORP_ID = (
+    os.getenv("PROACTIVE_CHAT_CORP_ID") or os.getenv("DWS_EXPECTED_CORP_ID") or ""
+).strip()
+PROACTIVE_CHAT_POLL_SECONDS = max(15, _get_int("PROACTIVE_CHAT_POLL_SECONDS", 60))
+PROACTIVE_CHAT_DISCOVERY_SECONDS = max(300, _get_int("PROACTIVE_CHAT_DISCOVERY_SECONDS", 900))
+PROACTIVE_CHAT_GROUP_ALLOWLIST = tuple(
+    cid.strip() for cid in os.getenv("PROACTIVE_CHAT_GROUP_ALLOWLIST", "").split(",") if cid.strip()
+)
+
 DINGTALK_PUSH_BEARER_TOKEN = os.getenv("DINGTALK_PUSH_BEARER_TOKEN", "").strip()
 DINGTALK_PUSH_IP_ALLOWLIST_RAW = os.getenv("DINGTALK_PUSH_IP_ALLOWLIST", "").strip()
 
@@ -399,6 +485,9 @@ DINGTALK_IMAGE_MSG_PARAM_TEMPLATE = os.getenv(
 GEMINI_IMAGE_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "imagen-4.0-generate-001")
 GEMINI_IMAGE_EDIT_MODEL = os.environ.get("GEMINI_IMAGE_EDIT_MODEL", "gemini-2.0-flash-exp")
 OPENAI_IMAGE_MODEL = os.environ.get("OPENAI_IMAGE_MODEL", "gpt-image-2")
+OPENAI_IMAGE_COMPLEXITY = os.environ.get("OPENAI_IMAGE_COMPLEXITY", "").strip().lower()
+if OPENAI_IMAGE_COMPLEXITY not in {"", "low", "medium", "high"}:
+    raise ValueError("OPENAI_IMAGE_COMPLEXITY must be low, medium or high")
 DEFAULT_IMAGE_ASPECT_RATIO = os.environ.get("DEFAULT_IMAGE_ASPECT_RATIO", "1:1")
 DEFAULT_IMAGE_COUNT = max(1, min(4, _get_int("DEFAULT_IMAGE_COUNT", 1)))
 
@@ -431,18 +520,66 @@ BQB_WINDOW_SIZE = max(1, _get_int("BQB_WINDOW_SIZE", 5))
 BQB_WINDOW_MAX_COUNT = max(1, _get_int("BQB_WINDOW_MAX_COUNT", 2))
 # 表情包主体最大边长像素与卡片透明画布基准宽（抵消钉钉互动卡片 Markdown 图片强制 100% 撑满容器宽度）
 BQB_MAX_DISPLAY_PX = max(0, _get_int("BQB_MAX_DISPLAY_PX", 168))
-BQB_CARD_CANVAS_WIDTH_PX = max(0, _get_int("BQB_CARD_CANVAS_WIDTH_PX", 580))
+BQB_CARD_CANVAS_WIDTH_PX = max(0, _get_int("BQB_CARD_CANVAS_WIDTH_PX", 480))
 
 # ===== DingTalk Workspace CLI (dws) 只读群聊/引用上下文配置 =====
-# 安全边界：仅允许内部 Python 只读查询群消息与引用消息，严禁开放发送/修改/撤回/下载能力
+# 查询白名单仅允许只读操作；定向 @ 发送由 dws_members 的独立受限入口处理。
+# Deprecated：仅控制旧 dws_only=False 模式，不能关闭当前钉钉的 dws 会话读取。
 ENABLE_DWS_GROUP_CONTEXT = _get_bool("ENABLE_DWS_GROUP_CONTEXT", True)
 ENABLE_DWS_QUOTE_CONTEXT = _get_bool("ENABLE_DWS_QUOTE_CONTEXT", True)
+# Deprecated：仅供旧 dws 入库模式使用，当前钉钉不再持久化 dws 消息副本。
+DWS_PERSIST_GROUP_MESSAGES = _get_bool("DWS_PERSIST_GROUP_MESSAGES", True)
+DWS_QUOTE_FETCH_MEDIA = _get_bool("DWS_QUOTE_FETCH_MEDIA", True)
 DWS_BIN = os.getenv("DWS_BIN", "dws").strip() or "dws"
+_REPO_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DWS_CONFIG_DIR = os.getenv("DWS_CONFIG_DIR", "").strip()
+DWS_KEYCHAIN_DIR = os.getenv("DWS_KEYCHAIN_DIR", "").strip()
+
+
+def get_dws_config_dir() -> str:
+    """获取 dws 配置目录（环境变量优先，其次模块配置，最后探测 ./data-dws/config 与 ~/.config/dws）。"""
+    env_val = os.getenv("DWS_CONFIG_DIR", "").strip()
+    if env_val:
+        return env_val
+    if DWS_CONFIG_DIR:
+        return DWS_CONFIG_DIR
+    repo_cfg = os.path.join(_REPO_ROOT_DIR, "data-dws", "config")
+    if os.path.isdir(repo_cfg):
+        return repo_cfg
+    home_cfg = os.path.join(os.path.expanduser("~"), ".config", "dws")
+    if os.path.isdir(home_cfg):
+        return home_cfg
+    return ""
+
+
+def get_dws_keychain_dir() -> str:
+    """获取 dws 凭据目录（环境变量优先，其次模块配置，最后探测 ./data-dws/keychain）。"""
+    env_val = os.getenv("DWS_KEYCHAIN_DIR", "").strip()
+    if env_val:
+        return env_val
+    if DWS_KEYCHAIN_DIR:
+        return DWS_KEYCHAIN_DIR
+    repo_kc = os.path.join(_REPO_ROOT_DIR, "data-dws", "keychain")
+    if os.path.isdir(repo_kc):
+        return repo_kc
+    return ""
+
+
+# 可选显式绑定期望企业 CorpId（与 DINGTALK_CORP_ID 分离，避免触发 dingtalk_card 的第三方应用取 token 分支；
+# 未设置时自动使用钉钉 Stream 消息自带的 incoming_message.chatbot_corp_id 进行逐请求校验）
+DWS_EXPECTED_CORP_ID = (
+    os.getenv("DWS_EXPECTED_CORP_ID") or os.getenv("DINGTALK_CORP_ID") or ""
+).strip()
+DWS_AUTH_STATUS_TTL_SECONDS = max(10, _get_int("DWS_AUTH_STATUS_TTL_SECONDS", 300))
 DWS_CONTEXT_LIMIT = max(5, min(100, _get_int("DWS_CONTEXT_LIMIT", 40)))
 DWS_QUOTE_CONTEXT_BEFORE = max(1, min(20, _get_int("DWS_QUOTE_CONTEXT_BEFORE", 5)))
 DWS_QUOTE_CONTEXT_AFTER = max(1, min(20, _get_int("DWS_QUOTE_CONTEXT_AFTER", 5)))
 DWS_TIMEOUT_SECONDS = max(1.0, _get_float("DWS_TIMEOUT_SECONDS", 4.0))
 DWS_AUTH_BACKOFF_SECONDS = max(10, _get_int("DWS_AUTH_BACKOFF_SECONDS", 60))
+DWS_MAX_DOC_BYTES = max(65536, _get_int("DWS_MAX_DOC_BYTES", 10 * 1024 * 1024))
+DWS_MAX_DOC_CHARS = max(500, _get_int("DWS_MAX_DOC_CHARS", 12000))
+DWS_MAX_QUOTE_IMAGES = max(1, min(4, _get_int("DWS_MAX_QUOTE_IMAGES", 4)))
+# Deprecated：仅供旧 dws_only=False 的入库 / 合并过滤使用，当前钉钉不读取此名单。
 DWS_IGNORE_SENDERS = frozenset(
     s.strip() for s in os.getenv("DWS_IGNORE_SENDERS", "").split(",") if s.strip()
 )

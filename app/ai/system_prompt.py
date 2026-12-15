@@ -58,13 +58,20 @@ LaTeX 在聊天平台渲染不出来，用 Unicode 代替（x², √x）。
     return base
 
 
-def _build_semi_stable_segment(group_info: Optional[Dict], soul_content: Optional[str], bot_name: str) -> Optional[str]:
+def _build_semi_stable_segment(
+    group_info: Optional[Dict],
+    soul_content: Optional[str],
+    bot_name: str,
+    member_context: Optional[str] = None,
+) -> Optional[str]:
     parts: List[str] = []
     if group_info:
         group_name = group_info.get("name", "Unknown Group")
         parts.append(f"当前群聊: '{group_name}'")
     if soul_content:
         parts.append(f"{bot_name} 的个性设定:\n{soul_content}")
+    if member_context:
+        parts.append(member_context)
     return "\n\n".join(parts) if parts else None
 
 
@@ -85,6 +92,7 @@ def build_system_prompt_blocks(
     bot_name: str,
     current_date: datetime,
     enable_bqb: bool = False,
+    member_context: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """构建 system prompt 的分段 block list。
 
@@ -98,7 +106,12 @@ def build_system_prompt_blocks(
         "cache_control": {"type": "ephemeral"},
     })
 
-    semi = _build_semi_stable_segment(group_info, soul_content, bot_name)
+    semi = _build_semi_stable_segment(
+        group_info,
+        soul_content,
+        bot_name,
+        member_context=member_context,
+    )
     if semi:
         blocks.append({
             "type": "text",
@@ -119,6 +132,7 @@ def build_system_prompt_content(
     group_info: Optional[Dict],
     soul_content: Optional[str],
     enable_bqb: bool = False,
+    member_context: Optional[str] = None,
 ) -> Union[str, List[Dict[str, Any]]]:
     """构建可直接放进 system message content 字段的最终内容。
 
@@ -143,6 +157,7 @@ def build_system_prompt_content(
         bot_name=bot_name,
         current_date=current_date,
         enable_bqb=enable_bqb,
+        member_context=member_context,
     )
 
     if ENABLE_CACHE_BLOCKS and AI_BACKEND in ("openai", "openrouter"):

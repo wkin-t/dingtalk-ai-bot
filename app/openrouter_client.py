@@ -17,7 +17,14 @@ try:
 except ImportError:
     from openrouter.components import ReasoningConfig as Reasoning
 
+from app import config as app_config
+from app.ai.prompt_cache import (
+    attach_history_cache_breakpoint,
+    build_cache_session_key,
+)
+from app.ai.router import ROUTER_IMAGE_GEN_FALSE_HINT
 from app.ai.sampling_clamp import clamp_temperature, clamp_top_p
+from app.ai.thinking_policy import normalize_thinking_level, normalize_thinking_for_models, thinking_capabilities_prompt
 from app.config import (
     OPENROUTER_API_KEY,
     OPENROUTER_BASE_URL,
@@ -27,11 +34,13 @@ from app.config import (
 )
 
 EFFORT_MAPPING = {
-    "minimal": "none",
-    "low": "none",
+    "none": "none",
+    "minimal": "low",
+    "low": "low",
     "medium": "medium",
     "high": "high",
-    "xhigh": "high",
+    "xhigh": "xhigh",
+    "max": "max",
 }
 
 
@@ -41,6 +50,27 @@ def _build_client() -> OpenRouter:
         api_key=OPENROUTER_API_KEY,
         server_url=OPENROUTER_BASE_URL,
     )
+
+
+def _build_provider_preferences(config: Optional[Dict[str, Any]], *, require_non_empty: bool = False) -> Optional[ProviderPreferences]:
+    """构造 OpenRouter ProviderPreferences（如 order=['Anthropic']，防 Bedrock 静默忽略 cache_control）。"""
+    cfg_dict = config or {}
+    provider_order = cfg_dict.get("provider_order", [])
+    provider_sort = cfg_dict.get("provider_sort", "")
+    if require_non_empty and not provider_order and not provider_sort:
+        return None
+    provider_kwargs: Dict[str, Any] = {"allow_fallbacks": True}
+    if provider_order:
+        provider_kwargs["order"] = provider_order
+    if provider_sort:
+        provider_kwargs["sort"] = ProviderSortConfig(by=provider_sort)
+    return ProviderPreferences(**provider_kwargs)
+
+
+def _router_provider_preferences() -> Optional[ProviderPreferences]:
+    """路由与简单后台调用沿用 lite/fast 的 provider 偏好（默认优先 Anthropic 直连以保留 prompt cache）。"""
+    cfg_dict = OPENROUTER_MODEL_CONFIG.get("lite") or OPENROUTER_MODEL_CONFIG.get("fast") or {}
+    return _build_provider_preferences(cfg_dict, require_non_empty=True)
 
 
 def _is_complete_reasoning(rd: list) -> bool:
@@ -109,6 +139,7 @@ async def call_openrouter_stream(
     temperature: float = 0.7,
     top_p: Optional[float] = None,
     conversation_id: str = "",
+    cache_session_id: str = "",
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """
     通过 openrouter 官方 SDK 调用 OpenRouter（流式）。
@@ -136,6 +167,8 @@ async def call_openrouter_stream(
             print(f"⚠️ [OpenRouter] top_p {top_p} → clamp 到 {clamped_top_p}")
         top_p = clamped_top_p
 
+    thinking_level = normalize_thinking_level(thinking_level, model, backend="openrouter")
+    thinking_level = normalize_thinking_for_models(thinking_level, [model] + config.get("fallbacks", []), "openrouter")
     print(f"📡 [OpenRouter] 请求模型: {model} (路由: {route_key}, thinking: {thinking_level})")
     print(f"🌡️ [OpenRouter] 实际下发 temperature={temperature}, top_p={top_p if top_p is not None else 'default(unset)'}")
 
@@ -148,14 +181,7 @@ async def call_openrouter_stream(
         client = _build_client()
 
         # ── 构建 provider 偏好 ──
-        provider_order = config.get("provider_order", [])
-        provider_sort = config.get("provider_sort", "")
-        provider_kwargs: Dict[str, Any] = {"allow_fallbacks": True}
-        if provider_order:
-            provider_kwargs["order"] = provider_order
-        if provider_sort:
-            provider_kwargs["sort"] = ProviderSortConfig(by=provider_sort)
-        provider_pref = ProviderPreferences(**provider_kwargs)
+        provider_pref = _build_provider_preferences(config)
 
         # ── 模型列表（含 fallback）──
         fallbacks = config.get("fallbacks", [])
@@ -164,7 +190,7 @@ async def call_openrouter_stream(
         # ── Reasoning effort ──
         reasoning_param = None
         effort = EFFORT_MAPPING.get(thinking_level)
-        if config.get("supports_reasoning") and effort and effort != "none":
+        if config.get("supports_reasoning") and effort:
             reasoning_param = Reasoning(effort=effort)
 
         # ── Web search via plugins ──
@@ -181,13 +207,19 @@ async def call_openrouter_stream(
                 }
             }
 
-        # ── Session ID（OpenRouter 可观测性，哈希保护用户标识）──
+        # ── Session ID（OpenRouter 粘性路由与可观测性，哈希保护用户标识）──
         session_id_val = None
         if conversation_id:
             session_id_val = hashlib.sha256(conversation_id.encode()).hexdigest()[:32]
+        elif cache_session_id:
+            session_id_val = build_cache_session_key(app_config.BOT_ID, cache_session_id)
 
-        # ── 消息预处理（不含视觉内容的模型移除图片）──
+        # ── 消息预处理（不含视觉内容的模型移除图片；开启缓存分块时在历史尾部补断点）──
         final_messages = messages if config.get("supports_vision", True) else _strip_images(messages)
+        if app_config.ENABLE_CACHE_BLOCKS:
+            final_messages = attach_history_cache_breakpoint(
+                final_messages, responses_format=False
+            )
 
         call_kwargs: Dict[str, Any] = {
             "messages": final_messages,
@@ -279,6 +311,7 @@ async def call_openrouter_stream(
                 "output_tokens": output_tokens,
                 "cached_tokens": cached_tokens,
                 "latency_ms": latency_ms,
+                "thinking_level": thinking_level if config.get("supports_reasoning") else "default",
             }
         }
 
@@ -301,7 +334,11 @@ async def call_openrouter_simple(prompt: str, max_tokens: Optional[int] = None) 
             "messages": [{"role": "user", "content": prompt}],
             "model": OPENROUTER_ROUTER_MODEL,
             "stream": True,
+            "session_id": build_cache_session_key(app_config.BOT_ID, "simple", purpose="simple"),
         }
+        provider_pref = _router_provider_preferences()
+        if provider_pref is not None:
+            send_kwargs["provider"] = provider_pref
         if max_tokens is not None:
             send_kwargs["max_tokens"] = max_tokens
         async with await client.chat.send_async(**send_kwargs) as stream:
@@ -323,12 +360,8 @@ async def analyze_complexity_with_openrouter(
     用 OpenRouter 轻量模型分析消息复杂度，输出路由建议。
     返回与 analyze_complexity_unified 相同的 dict 格式。
     """
-    soul_instruction = f"你的性格设定: {soul_text[:100]}\n   " if soul_text else ""
-
-    prompt = f"""分析用户问题，返回 JSON 路由建议。
-
-问题: {content[:300]}
-有图片: {"是" if has_images else "否"}
+    # 静态路由规则与能力表前置到 system 消息（并附 cache_control 断点），动态问题/Soul 后置到 user 消息
+    router_system_prompt = f"""分析用户问题，返回 JSON 路由建议。
 
 选择规则:
 1. model（三个选项）:
@@ -337,17 +370,14 @@ async def analyze_complexity_with_openrouter(
    - "pro": 仅用于复杂数学证明、学术研究、系统架构设计、复杂图片分析
 
 2. thinking_level:
-   - "minimal": 简单问候如"你好"、"谢谢"、"再见"
-   - "low": 普通问答、事实查询
-   - "medium": 需要推理、代码问题
-   - "high": 复杂分析、算法设计
+{thinking_capabilities_prompt("openrouter", {slot: config["model"] for slot, config in OPENROUTER_MODEL_CONFIG.items()})}
 
 3. need_search:
    - true: 需要实时信息（天气、新闻、股价、最新事件、当前日期）
    - false: 不需要（默认）
 
-4. thinking_text: 一句简短思考状态（10字以内，不用emoji），和问题内容相关
-   {soul_instruction}例如: 代码→"正在编译思路中", 数学→"开始推演计算", 闲聊→"让我想想"
+4. thinking_text: 一句简短思考状态（10字以内，不用emoji），和问题内容相关，若有性格设定请贴合该性格
+   例如: 代码→"正在编译思路中", 数学→"开始推演计算", 闲聊→"让我想想"
 
 5. temperature:
    - "precise": 代码、数学、翻译、事实查询（需要准确性）
@@ -358,7 +388,7 @@ async def analyze_complexity_with_openrouter(
 
 6. need_image_gen:
    - true: 用户明确要求 AI 全新绘制/画画/生成插图（如"画一只穿宇航服的猫"）
-   - false: 默认（注意：讨要现成表情包、梗图或斗图如"来张表情包"、"发个熊猫头/鲁迅梗图"属于聊天配图，必须设为 false）
+   - false: 默认（{ROUTER_IMAGE_GEN_FALSE_HINT}）
 
 7. need_image_edit:
    - true: 有图片(has_images=是) 且用户文字中明确包含修改指令（"帮我改"、"修改"、"换颜色"、"去掉背景"、"再生成类似的"等）
@@ -367,17 +397,35 @@ async def analyze_complexity_with_openrouter(
 只返回JSON:
 {{"model":"fast","thinking_level":"low","need_search":false,"temperature":"balanced","need_image_gen":false,"need_image_edit":false,"reason":"简短原因","thinking_text":"正在思考"}}"""
 
+    soul_section = f"你的性格设定: {soul_text[:100]}\n请让 thinking_text 符合这个性格。\n\n" if soul_text else ""
+    router_user_prompt = f"""{soul_section}问题: {content[:300]}
+有图片: {"是" if has_images else "否"}"""
+    router_system_content: Any = (
+        [{"type": "text", "text": router_system_prompt, "cache_control": {"type": "ephemeral"}}]
+        if app_config.ENABLE_CACHE_BLOCKS
+        else router_system_prompt
+    )
+    router_messages = [
+        {"role": "system", "content": router_system_content},
+        {"role": "user", "content": router_user_prompt},
+    ]
+
     try:
         client = _build_client()
         # SDK 的 send_async 始终返回 EventStreamAsync，stream=False 无效；改为流式收集
         raw_parts: List[str] = []
         # 不设 max_tokens：原 200 在 thinking 模型上会被思考全部消耗，留给 JSON 输出 0 token。
         # 让上游用默认值（通常 4096+），路由 JSON 仅 ~100 token 占用极少。
-        async with await client.chat.send_async(
-            messages=[{"role": "user", "content": prompt}],
-            model=OPENROUTER_ROUTER_MODEL,
-            stream=True,
-        ) as stream:
+        router_send_kwargs: Dict[str, Any] = {
+            "messages": router_messages,
+            "model": OPENROUTER_ROUTER_MODEL,
+            "stream": True,
+            "session_id": build_cache_session_key(app_config.BOT_ID, "router", purpose="router"),
+        }
+        provider_pref = _router_provider_preferences()
+        if provider_pref is not None:
+            router_send_kwargs["provider"] = provider_pref
+        async with await client.chat.send_async(**router_send_kwargs) as stream:
             async for chunk in stream:
                 if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
                     raw_parts.append(chunk.choices[0].delta.content)
@@ -385,9 +433,13 @@ async def analyze_complexity_with_openrouter(
         json_match = re.search(r'\{.*?\}', raw, re.DOTALL)
         if json_match:
             result = json.loads(json_match.group())
+            if result.get("model") not in {"lite", "fast", "pro"}:
+                result["model"] = "fast"
             if has_images and result.get("model") == "lite":
                 result["model"] = "fast"
                 result["reason"] = result.get("reason", "") + " [图片升级→fast]"
+            model = OPENROUTER_MODEL_CONFIG.get(result["model"], OPENROUTER_MODEL_CONFIG["fast"])["model"]
+            result["thinking_level"] = normalize_thinking_level(result.get("thinking_level", "low"), model, backend="openrouter")
             print(f"🔄 [OR路由] 分析: {result.get('model')} / {result.get('thinking_level')} / reason={result.get('reason')}")
             return result
     except Exception as e:

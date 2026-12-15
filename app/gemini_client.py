@@ -11,8 +11,17 @@ import re
 from typing import List, Dict, Any, Optional, AsyncGenerator
 from google import genai
 from google.genai import types
+from app import config as app_config
 from app import gemini_sse_patch
+from app.ai.prompt_cache import build_cache_session_key
+
 gemini_sse_patch.apply()
+from app.ai.router import ROUTER_IMAGE_GEN_FALSE_HINT
+from app.ai.thinking_policy import (
+    normalize_thinking_level,
+    supported_thinking_levels,
+    thinking_capabilities_prompt,
+)
 from app.ai.sampling_clamp import clamp_top_p
 from app.error_safety import safe_error_summary, safe_display_text, safe_model_name
 from app.config import (
@@ -24,6 +33,7 @@ from app.config import (
     DEFAULT_MODEL,
     GEMINI_MODEL_LITE,
     GEMINI_MODEL_FAST,
+    MODEL_LITE,
     MODEL_ROUTER_FALLBACK,
     MODEL_LITE_FALLBACK,
     MODEL_FAST_FALLBACK,
@@ -124,6 +134,42 @@ def _select_fallback_model(primary_model: str, route_slot: Optional[str] = None)
     return overrides.get(route_slot, "") or primary_model
 
 
+def _route_models() -> Dict[str, str]:
+    """返回 Gemini 路由档位到实际模型名的映射。
+
+    后缀只属于中转站模型别名，不能从中推断 thinking level；能力判断统一交给
+    ``thinking_policy``，这里仅维护当前容器的档位配置。
+    """
+    return {
+        "lite": MODEL_LITE,
+        "fast": GEMINI_MODEL_FAST,
+        "pro": DEFAULT_MODEL,
+    }
+
+
+def _normalize_route_result(result: Dict[str, Any], has_images: bool = False) -> Dict[str, Any]:
+    """校验路由模型、档位和思考深度，并按最终模型能力校正思考深度。"""
+    models = _route_models()
+    model_to_slot = {model: slot for slot, model in models.items() if model}
+    requested_model = result.get("model")
+    route_slot = result.get("route_slot")
+    if route_slot not in models:
+        route_slot = model_to_slot.get(requested_model)
+    if route_slot not in models:
+        route_slot = "lite" if result.get("thinking_level") == "minimal" else "fast"
+    if has_images and route_slot == "lite":
+        route_slot = "fast"
+    result["route_slot"] = route_slot
+    # route_slot 是下游真实调用的唯一档位来源，避免模型输出越过配置选择别的模型。
+    result["model"] = models[route_slot]
+    result["thinking_level"] = normalize_thinking_level(
+        result.get("thinking_level", "low"),
+        result["model"],
+        backend="gemini",
+    )
+    return result
+
+
 async def _is_circuit_open_safe() -> bool:
     """熔断状态读取失败时按未熔断处理，不能反向阻断主请求。"""
     try:
@@ -165,12 +211,16 @@ async def warn_stale_circuit_without_fallback() -> None:
 
 def call_gemini_sync(active_client: genai.Client, model: str, prompt: str) -> str:
     """执行一次同步 Gemini provider 调用，不包含熔断或 fallback 副作用。"""
+    simple_cache_key = build_cache_session_key(app_config.BOT_ID, "simple", purpose="simple")
     response = active_client.models.generate_content(
         model=model,
         contents=[types.Content(role="user", parts=[types.Part.from_text(text=prompt)])],
         # 不设 max_output_tokens：Soul 进化用的是思考模型，思考约 800~950 token 计入输出上限，
         # 设 500 时实测 4 次 0 次能产出有效 JSON（思考吃掉约 478，只剩十几个 token 输出）
-        config=types.GenerateContentConfig(temperature=0.7),
+        config=types.GenerateContentConfig(
+            temperature=0.7,
+            http_options=types.HttpOptions(headers={"X-Session-Id": simple_cache_key}),
+        ),
     )
     return response.text or ""
 
@@ -188,57 +238,56 @@ async def analyze_complexity_with_model(content: str, has_images: bool = False, 
     Returns:
         {
             "model": "gemini-3-flash-preview" or "gemini-3.1-pro-preview",
-            "thinking_level": "minimal" | "low" | "medium" | "high",
+            "thinking_level": "minimal" | "low" | "medium" | "high" | "xhigh",
             "need_search": true | false,
             "reason": "分析原因"
         }
     """
     import json
 
+    route_models = _route_models()
     if analysis_model is None:
         analysis_model = GEMINI_MODEL_LITE
 
     print(f"🔍 [预分析] 函数被调用，内容: {content[:50]}...")
     print(f"🔍 [预分析] has_images={has_images}")
 
-    # 构造分析提示
-    soul_instruction = ""
-    if soul_text:
-        soul_instruction = f"你的性格设定: {soul_text[:100]}\n   请让思考短语符合这个性格。\n   "
-
-    analysis_prompt = f"""分析用户问题，返回 JSON 路由建议。
-
-问题: {content[:300]}
-有图片: {"是" if has_images else "否"}
+    capability_hint = thinking_capabilities_prompt("gemini", route_models)
+    # 全部静态规则与模型能力表放入 system_instruction，仅动态问题/图片/Soul 放 contents，提升隐式前缀缓存命中率
+    router_system_instruction = f"""分析用户问题，返回 JSON 路由建议。
 
 选择规则:
 1. model:
-   - "{GEMINI_MODEL_FAST}": 日常问答、代码、一般分析 (默认)
-   - "{DEFAULT_MODEL}": 仅用于复杂数学证明、学术研究、系统架构设计
+   - "{route_models['lite']}": 简单问候、短确认
+   - "{route_models['fast']}": 日常问答、代码、一般分析 (默认)
+   - "{route_models['pro']}": 仅用于复杂数学证明、学术研究、系统架构设计
 
 2. thinking_level:
-   - "minimal": 简单问候如"你好"、"谢谢"
-   - "low": 普通问答、事实查询
+   - "low": 简单问候、普通问答、事实查询；Gemini 4 不支持关闭思考
    - "medium": 需要一定推理、代码问题
    - "high": 复杂分析、算法设计
+   - "xhigh": 仅当所选模型能力表允许时使用；模型名后缀不是思考深度
+
+模型能力表（必须以所选档位的实际模型为准，不要按模型名后缀猜测）：
+{capability_hint}
 
 3. need_search:
    - true: 需要实时信息（天气、新闻、股价、最新事件、当前日期、现在是几年、今年是哪年）
    - false: 不需要联网（默认）
 
 4. route_slot:
-   - "lite": 简单问候、短确认，通常配合 minimal thinking
+   - "lite": 简单问候、短确认，使用该模型能力表中的最低档
    - "fast": 日常问答、代码、一般分析
    - "pro": 复杂数学证明、学术研究、系统架构设计
 
 5. thinking_text:
    - 一句简短的思考状态（10字以内，不用emoji），要和问题内容相关，风格符合你的性格
-   - {soul_instruction}例如: 代码问题→"正在编译思路中", 数学问题→"开始推演计算", 闲聊→"让我想想"
+   - 例如: 代码问题→"正在编译思路中", 数学问题→"开始推演计算", 闲聊→"让我想想"
    - 要有个性、不重复
 
 6. need_image_gen:
    - true: 用户明确要求 AI 全新绘制/画画/插图/生成图片（如"画一只穿宇航服的猫"）
-   - false: 不需要生图（默认；注意：讨要现成表情包、梗图或斗图如"来张表情包"、"发个熊猫头/鲁迅梗图"属于聊天配图，必须设为 false）
+   - false: 不需要生图（默认；{ROUTER_IMAGE_GEN_FALSE_HINT}）
 
 7. image_gen_params (仅当 need_image_gen=true 时):
    - prompt: 提取用户描述的图片内容，转为英文描述（生图模型只支持英文）
@@ -259,18 +308,33 @@ async def analyze_complexity_with_model(content: str, has_images: bool = False, 
 重要: 如果问题涉及"今年"、"现在"、"当前时间"等，设置 need_search=true
 
 只返回JSON:
-{{"model":"{GEMINI_MODEL_FAST}","route_slot":"fast","thinking_level":"low","need_search":false,"temperature":"balanced","need_image_gen":false,"need_image_edit":false,"reason":"简短原因","thinking_text":"正在思考"}}"""
+{{"model":"{route_models['fast']}","route_slot":"fast","thinking_level":"low","need_search":false,"temperature":"balanced","need_image_gen":false,"need_image_edit":false,"reason":"简短原因","thinking_text":"正在思考"}}"""
+
+    soul_section = f"你的性格设定: {soul_text[:100]}\n请让 thinking_text 符合这个性格。\n\n" if soul_text else ""
+    analysis_user_prompt = f"""{soul_section}问题: {content[:300]}
+有图片: {"是" if has_images else "否"}"""
+    router_cache_key = build_cache_session_key(app_config.BOT_ID, "router", purpose="router")
 
     async def _collect_analysis(active_client: genai.Client, model: str) -> str:
         """收集完整预分析流；任意 provider iterator 异常都回给 fallback 边界。"""
         raw_parts = []
         try:
+            analysis_config = types.GenerateContentConfig(
+                temperature=0.1,
+                system_instruction=router_system_instruction,
+                http_options=types.HttpOptions(headers={"X-Session-Id": router_cache_key}),
+            )
+            if any(family in model.lower() for family in ("gemini-3", "gemini-4", "thinking")):
+                analysis_config.thinking_config = types.ThinkingConfig(
+                    thinking_level=supported_thinking_levels(model, "gemini")[0],
+                    include_thoughts=False,
+                )
             response = await active_client.aio.models.generate_content_stream(
                 model=model,
-                contents=[types.Content(role="user", parts=[types.Part.from_text(text=analysis_prompt)])],
+                contents=[types.Content(role="user", parts=[types.Part.from_text(text=analysis_user_prompt)])],
                 # 不设 max_output_tokens：思考模型的思考 token 计入输出上限，
                 # 设 300 时实测 10 次里 9 次被思考吃光、JSON 被截断，路由静默降级
-                config=types.GenerateContentConfig(temperature=0.1),
+                config=analysis_config,
             )
             iterator = response.__aiter__()
         except asyncio.CancelledError:
@@ -343,20 +407,11 @@ async def analyze_complexity_with_model(content: str, has_images: bool = False, 
         json_match = re.search(r'\{.*\}', result_text, re.DOTALL)
         if json_match:
             result = json.loads(json_match.group())
-            # 验证和修正字段
-            if result.get("model") not in [GEMINI_MODEL_FAST, DEFAULT_MODEL]:
-                result["model"] = GEMINI_MODEL_FAST
-            if result.get("thinking_level") not in ["minimal", "low", "medium", "high"]:
-                result["thinking_level"] = "low"
-            route_slot = result.get("route_slot")
-            if route_slot not in {"lite", "fast", "pro"}:
-                if result.get("thinking_level") == "minimal":
-                    route_slot = "lite"
-                else:
-                    route_slot = "fast"
-            result["route_slot"] = route_slot
+            # 验证和修正字段；先确定最终档位/模型，再按该模型能力校正思考深度。
+            result = _normalize_route_result(result, has_images=has_images)
             if "need_search" not in result:
                 result["need_search"] = False
+            # Deprecated：图片意图字段只供 ENABLE_IMAGE_TOOLS=false 的预分析回滚分支。
             if "need_image_gen" not in result:
                 result["need_image_gen"] = False
             if "need_image_edit" not in result:
@@ -377,9 +432,11 @@ async def analyze_complexity_with_model(content: str, has_images: bool = False, 
     # 降级：返回保守的默认值
     print("⚠️ 使用降级默认配置")
     return {
-        "model": GEMINI_MODEL_FAST,
+        "model": route_models["fast"],
         "route_slot": "fast",
-        "thinking_level": "low",
+        "thinking_level": normalize_thinking_level(
+            "low", route_models["fast"], backend="gemini"
+        ),
         "need_search": False,
         "reason": "预分析失败，使用默认配置",
         "thinking_text": "正在思考 💭"
@@ -463,6 +520,9 @@ async def call_gemini_stream(
     temperature: float = 0.7,
     top_p: Optional[float] = None,
     route_slot: Optional[str] = None,
+    cache_session_id: str = "",
+    enable_image_tools: bool = False,
+    image_tool_inputs=None,
 ) -> AsyncGenerator[Dict[str, str], None]:
     """
     调用 Gemini API 进行流式生成
@@ -490,6 +550,11 @@ async def call_gemini_stream(
         # 转换消息格式
         system_instruction, contents = _convert_openai_to_gemini(messages)
 
+        image_session = None
+        if enable_image_tools:
+            from app.image_tools import ImageToolSession, image_tool_declarations
+            image_session = ImageToolSession("gemini", image_tool_inputs)
+
         # 配置工具 (Google Search 由智能路由决定)
         tools = []
         if enable_search:
@@ -504,6 +569,10 @@ async def call_gemini_stream(
                     "reason": "native" if tools else "not_requested",
                 }
             }
+
+        if image_session is not None:
+            declarations = [types.FunctionDeclaration(name=item["name"], description=item["description"], parameters_json_schema=item["parameters"]) for item in image_tool_declarations()]
+            tools.append(types.Tool(function_declarations=declarations))
 
         # 配置生成参数
         config_kwargs = {
@@ -530,6 +599,27 @@ async def call_gemini_stream(
                 ),
             ],
         }
+        if image_session is not None:
+            config_kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(disable=True)
+            # 静态图片工具说明前置在 system_instruction 开头（位于每日变动的 ## 时间 之前），避免跨日破坏稳定前缀
+            image_tool_notice = (
+                "You can actually generate and edit images using the provided functions. "
+                "Use them when requested; do not claim image tools are unavailable. "
+                "Editable images are current uploads or explicit quotes only. "
+                "After success the application displays real images in the same card; never invent image URLs."
+            )
+            config_kwargs["system_instruction"] = (
+                f"{image_tool_notice}\n\n{system_instruction}"
+                if system_instruction
+                else image_tool_notice
+            )
+
+        effective_cache_key = build_cache_session_key(app_config.BOT_ID, cache_session_id) if cache_session_id else ""
+        if effective_cache_key:
+            config_kwargs["http_options"] = types.HttpOptions(
+                headers={"X-Session-Id": effective_cache_key}
+            )
+
         # 应用 per-provider clamp（Gemini 限 [0, 2.0]）
         from app.ai.sampling_clamp import clamp_temperature
         clamped_temp = clamp_temperature(temperature, "gemini")
@@ -542,26 +632,39 @@ async def call_gemini_stream(
             if clamped_top_p != top_p:
                 print(f"⚠️ [Gemini] top_p {top_p} → clamp 到 {clamped_top_p}")
             config_kwargs["top_p"] = clamped_top_p
-        config = types.GenerateContentConfig(**config_kwargs)
-        print(f"🌡️ [Gemini] 实际下发 temperature={clamped_temp}, top_p={config_kwargs.get('top_p', 'default(unset)')}")
+        def _build_generation_config(active_model: str):
+            """按实际请求模型重新构建配置，尤其要重新校正 fallback 的 thinking level。"""
+            active_kwargs = dict(config_kwargs)
+            config = types.GenerateContentConfig(**active_kwargs)
+            requested_level = (
+                thinking_level.strip().lower()
+                if isinstance(thinking_level, str)
+                else ""
+            )
+            normalized_level = normalize_thinking_level(
+                thinking_level if ENABLE_THINKING else "low", active_model, backend="gemini"
+            )
+            print(
+                f"🌡️ [Gemini] 实际下发 temperature={clamped_temp}, "
+                f"top_p={active_kwargs.get('top_p', 'default(unset)')}"
+            )
 
-        # Gemini 3/4 使用 thinking_level；保留旧 thinking 别名的兼容性。
-        # thinking_level: minimal (最快) | low | medium | high (最深度)
-        if any(name in target_model.lower() for name in ('gemini-3', 'gemini-4', 'thinking')):
-            if ENABLE_THINKING and thinking_level != "minimal":
-                config.thinking_config = types.ThinkingConfig(
-                    thinking_level=thinking_level,
-                    include_thoughts=True
-                )
-                print(f"🧠 已启用 Thinking 模式 (level={thinking_level})")
-            else:
-                # gemini-3.8 系列不支持 minimal/none（400 THINKING_LEVEL_MINIMAL），
-                # low 是被支持档位里最轻量的一档，用它替代
-                config.thinking_config = types.ThinkingConfig(
-                    thinking_level="low",
-                    include_thoughts=False
-                )
-                print("⚡ Thinking 模式 (level=low, 快速响应)")
+            # Gemini 3/4 使用独立 thinking_level；模型别名后缀不改变该字段。
+            if any(name in active_model.lower() for name in ('gemini-3', 'gemini-4', 'thinking')):
+                if ENABLE_THINKING and requested_level != "minimal":
+                    config.thinking_config = types.ThinkingConfig(
+                        thinking_level=normalized_level,
+                        include_thoughts=True
+                    )
+                    print(f"🧠 已启用 Thinking 模式 (level={normalized_level})")
+                else:
+                    # Gemini provider 不接受 minimal；用该模型支持的最低 low，且不回传思考内容。
+                    config.thinking_config = types.ThinkingConfig(
+                        thinking_level=normalized_level,
+                        include_thoughts=False
+                    )
+                    print(f"⚡ Thinking 模式 (level={normalized_level}, 不回传思考摘要)")
+            return config
 
         async def _iterate_attempt(
             active_client: genai.Client,
@@ -577,23 +680,23 @@ async def call_gemini_stream(
             search_executed_sent = False
             actual_model = active_model
 
-            try:
-                response = await active_client.aio.models.generate_content_stream(
-                    model=active_model,
-                    contents=contents,
-                    config=config,
-                )
-                iterator = response.__aiter__()
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                raise _ProviderPreOutputError(error) from None
-
-            while True:
+            request_contents = list(contents)
+            seen_calls = {}
+            for tool_round in range(3):
+                model_parts = []
+                previous_usage = (input_tokens, output_tokens, cached_tokens)
+                input_tokens = output_tokens = cached_tokens = 0
+                round_config = _build_generation_config(active_model)
+                if image_session is not None and (tool_round == 2 or image_session.calls >= image_session.max_calls):
+                    round_config.tools = [tool for tool in tools if not getattr(tool, "function_declarations", None)] or None
+                # 每轮保留完整 provider parts，其中包含不可重建的 thought_signature。
                 try:
-                    chunk = await iterator.__anext__()
-                except StopAsyncIteration:
-                    break
+                    response = await active_client.aio.models.generate_content_stream(
+                        model=active_model,
+                        contents=list(request_contents),
+                        config=round_config,
+                    )
+                    iterator = response.__aiter__()
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
@@ -601,79 +704,123 @@ async def call_gemini_stream(
                         raise _ProviderStreamError(error) from None
                     raise _ProviderPreOutputError(error) from None
 
-                try:
-                    model_version = getattr(chunk, "model_version", None)
-                    if isinstance(model_version, str) and model_version.strip():
-                        actual_model = safe_model_name(model_version.strip())
+                while True:
+                    try:
+                        chunk = await iterator.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        if state["output_started"]:
+                            raise _ProviderStreamError(error) from None
+                        raise _ProviderPreOutputError(error) from None
 
-                    if hasattr(chunk, "usage_metadata") and chunk.usage_metadata:
-                        usage = chunk.usage_metadata
-                        if hasattr(usage, "prompt_token_count"):
-                            input_tokens = usage.prompt_token_count or 0
-                        if hasattr(usage, "candidates_token_count"):
-                            output_tokens = usage.candidates_token_count or 0
-                        if hasattr(usage, "cached_content_token_count"):
-                            cached = usage.cached_content_token_count or 0
-                            cached_tokens = cached if isinstance(cached, int) else 0
+                    try:
+                        model_version = getattr(chunk, "model_version", None)
+                        if isinstance(model_version, str) and model_version.strip():
+                            actual_model = safe_model_name(model_version.strip())
 
-                    if not chunk.candidates:
-                        continue
+                        if hasattr(chunk, "usage_metadata") and chunk.usage_metadata:
+                            usage = chunk.usage_metadata
+                            if hasattr(usage, "prompt_token_count"):
+                                input_tokens = usage.prompt_token_count or 0
+                            if hasattr(usage, "candidates_token_count"):
+                                output_tokens = usage.candidates_token_count or 0
+                            if hasattr(usage, "cached_content_token_count"):
+                                cached = usage.cached_content_token_count or 0
+                                cached_tokens = cached if isinstance(cached, int) else 0
 
-                    candidate = chunk.candidates[0]
-                    if not search_executed_sent and getattr(candidate, "grounding_metadata", None):
-                        search_executed_sent = True
-                        print("🌐 [搜索执行] Gemini grounding_metadata 回流，本次真实联网")
-                        yield {"search": {"executed": True}}
-
-                    if getattr(candidate, "finish_reason", None):
-                        # candidate.finish_reason 是 str 子类枚举，但 str() 会走自定义
-                        # __str__ 返回 "FinishReason.STOP" 而非纯值 "STOP"，用 .name 取真正的
-                        # 枚举名，否则下面的 in 判断永远不匹配，每次正常结束都会误报"异常"。
-                        finish_reason = getattr(candidate.finish_reason, "name", None) or str(candidate.finish_reason)
-                        if "SAFETY" in finish_reason:
-                            yield {"error": "⚠️ 内容被安全过滤器阻止。可能是图片包含敏感内容，或提示词触发了安全限制。请尝试其他图片或调整提问方式。"}
-                            return
-                        if finish_reason not in ["STOP", "MAX_TOKENS", ""]:
-                            print(f"⚠️ 异常的 finish_reason: {finish_reason}")
-
-                    if not candidate.content or not candidate.content.parts:
-                        continue
-
-                    for part in candidate.content.parts:
-                        is_thought = getattr(part, "thought", False)
-                        text_content = getattr(part, "text", "")
-                        if not text_content:
+                        if not chunk.candidates:
                             continue
 
-                        if is_thought:
-                            if ENABLE_THINKING and not thinking_sent:
-                                yield {"thinking_start": True}
-                                thinking_sent = True
-                            if ENABLE_THINKING:
+                        candidate = chunk.candidates[0]
+                        if not search_executed_sent and getattr(candidate, "grounding_metadata", None):
+                            search_executed_sent = True
+                            print("🌐 [搜索执行] Gemini grounding_metadata 回流，本次真实联网")
+                            yield {"search": {"executed": True}}
+
+                        if getattr(candidate, "finish_reason", None):
+                            # candidate.finish_reason 是 str 子类枚举，但 str() 会走自定义
+                            # __str__ 返回 "FinishReason.STOP" 而非纯值 "STOP"，用 .name 取真正的
+                            # 枚举名，否则下面的 in 判断永远不匹配，每次正常结束都会误报"异常"。
+                            finish_reason = getattr(candidate.finish_reason, "name", None) or str(candidate.finish_reason)
+                            if "SAFETY" in finish_reason:
+                                yield {"error": "⚠️ 内容被安全过滤器阻止。可能是图片包含敏感内容，或提示词触发了安全限制。请尝试其他图片或调整提问方式。"}
+                                return
+                            if finish_reason not in ["STOP", "MAX_TOKENS", ""]:
+                                print(f"⚠️ 异常的 finish_reason: {finish_reason}")
+
+                        if not candidate.content or not candidate.content.parts:
+                            continue
+
+                        model_parts.extend(candidate.content.parts)
+                        for part in candidate.content.parts:
+                            if image_session is not None and getattr(part, "function_call", None):
                                 state["output_started"] = True
-                                yield {"thinking": text_content}
-                        else:
-                            if thinking_sent:
-                                yield {"thinking_end": True}
-                                thinking_sent = False
-                            state["output_started"] = True
-                            yield {"content": text_content}
+                            is_thought = getattr(part, "thought", False)
+                            text_content = getattr(part, "text", "")
+                            if not text_content:
+                                continue
 
-                except asyncio.CancelledError:
-                    raise
-                except ValueError as error:
-                    print(f"⚠️ Chunk 处理警告: {safe_error_summary(error, 'stream')}")
-                except Exception as error:
-                    print(f"⚠️ 处理 chunk 异常: {safe_error_summary(error, 'stream')}")
+                            if is_thought:
+                                if ENABLE_THINKING and not thinking_sent:
+                                    yield {"thinking_start": True}
+                                    thinking_sent = True
+                                if ENABLE_THINKING:
+                                    state["output_started"] = True
+                                    yield {"thinking": text_content}
+                            else:
+                                if thinking_sent:
+                                    yield {"thinking_end": True}
+                                    thinking_sent = False
+                                state["output_started"] = True
+                                yield {"content": text_content}
 
-            latency_ms = int((time.time() - start_time) * 1000)
-            print(f"✅ 流式响应结束 | 请求模型: {safe_model_name(target_model)}, 实际模型: {safe_model_name(actual_model)}, 输入: {input_tokens} tokens, 输出: {output_tokens} tokens, 延迟: {latency_ms}ms")
-            cache_pct = round(cached_tokens / input_tokens * 100) if input_tokens else 0
-            print(f"💾 [Cache] Gemini | cached={cached_tokens}/{input_tokens} ({cache_pct}%)")
+                    except asyncio.CancelledError:
+                        raise
+                    except ValueError as error:
+                        print(f"⚠️ Chunk 处理警告: {safe_error_summary(error, 'stream')}")
+                    except Exception as error:
+                        print(f"⚠️ 处理 chunk 异常: {safe_error_summary(error, 'stream')}")
 
-            if output_tokens == 0 and not state["output_started"]:
-                yield {"error": "⚠️ Gemini API 没有返回任何内容。可能原因：\n1. 图片内容触发了安全过滤器\n2. 图片格式不支持或损坏\n3. API 遇到内部错误\n\n请尝试：\n- 更换其他图片\n- 添加文字描述一起发送\n- 稍后重试"}
-                return
+                latency_ms = int((time.time() - start_time) * 1000)
+                print(f"✅ 流式响应结束 | 请求模型: {safe_model_name(target_model)}, 实际模型: {safe_model_name(actual_model)}, 输入: {input_tokens} tokens, 输出: {output_tokens} tokens, 延迟: {latency_ms}ms")
+                cache_pct = round(cached_tokens / input_tokens * 100) if input_tokens else 0
+                print(f"💾 [Cache] Gemini | cached={cached_tokens}/{input_tokens} ({cache_pct}%)")
+
+                if output_tokens == 0 and not state["output_started"]:
+                    yield {"error": "⚠️ Gemini API 没有返回任何内容。可能原因：\n1. 图片内容触发了安全过滤器\n2. 图片格式不支持或损坏\n3. API 遇到内部错误\n\n请尝试：\n- 更换其他图片\n- 添加文字描述一起发送\n- 稍后重试"}
+                    return
+
+                input_tokens += previous_usage[0]
+                output_tokens += previous_usage[1]
+                cached_tokens += previous_usage[2]
+                calls = [part.function_call for part in model_parts if getattr(part, "function_call", None)]
+                if not calls or image_session is None:
+                    break
+                if tool_round == 2:
+                    yield {"error": "本轮图片工具调用已结束，请在下一条消息继续。"}
+                    return
+                responses = []
+                for call in calls:
+                    import json
+                    fingerprint = json.dumps({"name": call.name, "args": call.args}, sort_keys=True, ensure_ascii=False)
+                    call_key = getattr(call, "id", None) or fingerprint
+                    if call_key in seen_calls:
+                        old_fingerprint, result = seen_calls[call_key]
+                        if old_fingerprint != fingerprint:
+                            yield {"error": "图片工具调用标识冲突，请重试。"}
+                            return
+                    else:
+                        yield {"image_tool": {"name": call.name, "state": "started"}}
+                        result = await image_session.execute(call.name, call.args)
+                        seen_calls[call_key] = (fingerprint, result)
+                        if result.images:
+                            yield {"generated_images": result.images}
+                        yield {"image_tool": {"name": call.name, "state": "completed" if result.response.get("ok") else "failed", "error": result.response.get("error", "")}}
+                    responses.append(types.Part(function_response=types.FunctionResponse(id=getattr(call, "id", None), name=call.name, response=result.response)))
+                request_contents.extend([types.Content(role="model", parts=model_parts), types.Content(role="user", parts=responses)])
 
             usage_payload = {
                 "model": safe_model_name(actual_model),
@@ -681,6 +828,9 @@ async def call_gemini_stream(
                 "output_tokens": output_tokens,
                 "cached_tokens": cached_tokens,
                 "latency_ms": latency_ms,
+                "thinking_level": normalize_thinking_level(
+                    thinking_level if ENABLE_THINKING else "low", active_model, "gemini"
+                ),
             }
             if fallback_used:
                 usage_payload.update({
@@ -780,7 +930,8 @@ async def call_gemini_stream(
 
 async def google_search(query: str) -> Optional[str]:
     """
-    用 Gemini Flash + Google Search grounding 做实时搜索。
+    Deprecated：旧跨后端搜索摘要注入，仅保留显式 fallback 兼容回滚。
+    Gemini 主对话的原生 google_search 工具仍在使用，不属于此函数的弃用范围。
     返回搜索摘要文本，供其他后端注入 prompt（原生搜索不可用时的 fallback）。
 
     要点：

@@ -187,6 +187,16 @@ def _make_analysis_chunk(text: str):
 class TestAnalyzeComplexity:
     """智能路由分析测试"""
 
+    def test_actual_lite_model_is_independent_of_router_and_images_upgrade_before_depth(self):
+        from app import gemini_client as gc
+
+        with patch.object(gc, "MODEL_LITE", "gemini-4-hydrogen-low"), patch.object(gc, "GEMINI_MODEL_LITE", "gemini-4-carbon-high"), patch.object(gc, "GEMINI_MODEL_FAST", "gemini-4-argon-high"):
+            lite = gc._normalize_route_result({"route_slot": "lite", "thinking_level": "xhigh"})
+            assert lite["model"] == "gemini-4-hydrogen-low" and lite["thinking_level"] == "xhigh"
+            upgraded = gc._normalize_route_result({"route_slot": "lite", "thinking_level": "xhigh"}, has_images=True)
+            assert upgraded["route_slot"] == "fast" and upgraded["model"] == "gemini-4-argon-high"
+            assert upgraded["thinking_level"] == "high"
+
     @pytest.mark.asyncio
     async def test_normal_analysis(self):
         """正常分析返回结果"""
@@ -201,6 +211,18 @@ class TestAnalyzeComplexity:
         assert result["thinking_level"] == "low"
         assert result["need_search"] is False
         assert result["route_slot"] == "fast"
+
+    @pytest.mark.asyncio
+    async def test_analysis_explicitly_uses_low_instead_of_provider_default(self):
+        from app.gemini_client import analyze_complexity_with_model
+
+        with patch("app.gemini_client.client") as mock_client:
+            chunk = _make_analysis_chunk('{"route_slot":"lite","thinking_level":"low"}')
+            mock_client.aio.models.generate_content_stream = AsyncMock(return_value=_async_iter([chunk]))
+            await analyze_complexity_with_model("你好", analysis_model="gemini-4-hydrogen-low")
+            config = mock_client.aio.models.generate_content_stream.call_args.kwargs["config"]
+            assert config.thinking_config.thinking_level == "LOW"
+            assert config.thinking_config.include_thoughts is False
 
     @pytest.mark.asyncio
     async def test_complex_question_routes_to_pro(self):
@@ -344,6 +366,83 @@ class TestAnalyzeComplexity:
 
         assert result["thinking_level"] == "low"
 
+    @pytest.mark.asyncio
+    async def test_route_slot_uses_configured_lite_model_and_hydrogen_xhigh(self):
+        """路由按最终档位使用配置模型，并保留 Hydrogen 独有 xhigh。"""
+        from app import gemini_client
+
+        with patch.object(gemini_client, "MODEL_LITE", "gemini-4-hydrogen-low"), \
+             patch.object(gemini_client, "GEMINI_MODEL_FAST", "gemini-4-argon-high"), \
+             patch.object(gemini_client, "DEFAULT_MODEL", "gemini-4-carbon-high"), \
+             patch.object(gemini_client, "client") as mock_client:
+            chunk = _make_analysis_chunk(
+                '{"model":"invalid","route_slot":"lite","thinking_level":"xhigh",'
+                '"need_search":false,"reason":"Hydrogen"}'
+            )
+            mock_client.aio.models.generate_content_stream = AsyncMock(
+                return_value=_async_iter([chunk])
+            )
+            result = await gemini_client.analyze_complexity_with_model("复杂问题")
+
+        assert result["model"] == "gemini-4-hydrogen-low"
+        assert result["route_slot"] == "lite"
+        assert result["thinking_level"] == "xhigh"
+
+    @pytest.mark.asyncio
+    async def test_route_preserves_neon_xhigh_and_downgrades_carbon_xhigh(self):
+        """Neon 支持 xhigh；Carbon 不支持 xhigh，降到 high。"""
+        from app import gemini_client
+
+        with patch.object(gemini_client, "MODEL_LITE", "gemini-4-hydrogen"), \
+             patch.object(gemini_client, "GEMINI_MODEL_FAST", "gemini-4-neon"), \
+             patch.object(gemini_client, "DEFAULT_MODEL", "gemini-4-carbon"), \
+             patch.object(gemini_client, "client") as mock_client:
+            neon_chunk = _make_analysis_chunk(
+                '{"model":"gemini-4-neon","route_slot":"fast","thinking_level":"xhigh",'
+                '"need_search":false,"reason":"Neon xhigh"}'
+            )
+            mock_client.aio.models.generate_content_stream = AsyncMock(
+                return_value=_async_iter([neon_chunk])
+            )
+            neon_result = await gemini_client.analyze_complexity_with_model("较难代码问题")
+
+            carbon_chunk = _make_analysis_chunk(
+                '{"model":"gemini-4-carbon","route_slot":"pro","thinking_level":"xhigh",'
+                '"need_search":false,"reason":"Carbon xhigh"}'
+            )
+            mock_client.aio.models.generate_content_stream = AsyncMock(
+                return_value=_async_iter([carbon_chunk])
+            )
+            carbon_result = await gemini_client.analyze_complexity_with_model("复杂数学证明")
+
+        assert neon_result["model"] == "gemini-4-neon"
+        assert neon_result["route_slot"] == "fast"
+        assert neon_result["thinking_level"] == "xhigh"
+        assert carbon_result["model"] == "gemini-4-carbon"
+        assert carbon_result["route_slot"] == "pro"
+        assert carbon_result["thinking_level"] == "high"
+
+    @pytest.mark.asyncio
+    async def test_route_downgrades_xhigh_for_non_hydrogen_model_to_high(self):
+        """Argon/Carbon 不支持 xhigh 时降到该模型最高档 high，而非 low。"""
+        from app import gemini_client
+
+        with patch.object(gemini_client, "MODEL_LITE", "gemini-4-argon-low"), \
+             patch.object(gemini_client, "GEMINI_MODEL_FAST", "gemini-4-argon-high"), \
+             patch.object(gemini_client, "DEFAULT_MODEL", "gemini-4-carbon-high"), \
+             patch.object(gemini_client, "client") as mock_client:
+            chunk = _make_analysis_chunk(
+                '{"model":"gemini-4-argon-high","route_slot":"fast","thinking_level":"xhigh",'
+                '"need_search":false,"reason":"unsupported xhigh"}'
+            )
+            mock_client.aio.models.generate_content_stream = AsyncMock(
+                return_value=_async_iter([chunk])
+            )
+            result = await gemini_client.analyze_complexity_with_model("复杂问题")
+
+        assert result["model"] == "gemini-4-argon-high"
+        assert result["thinking_level"] == "high"
+
 
 # ─── call_gemini_stream 测试 ─────────────────────────────────────
 
@@ -378,6 +477,54 @@ class TestCallGeminiStream:
         assert thinking is not None
         assert thinking.thinking_level.lower() == expected_level
         assert thinking.include_thoughts is include_thoughts
+
+    @pytest.mark.asyncio
+    async def test_hydrogen_xhigh_reaches_sdk_as_independent_depth(self):
+        """Hydrogen 的 xhigh 作为 thinking_level 独立字段下发。"""
+        from app import gemini_client
+
+        with patch.object(gemini_client, "ENABLE_THINKING", True), \
+             patch.object(gemini_client, "client") as mock_client:
+            generate = AsyncMock(return_value=_async_iter([self._make_chunk("答案")]))
+            mock_client.aio.models.generate_content_stream = generate
+            results = [item async for item in gemini_client.call_gemini_stream(
+                messages=[{"role": "user", "content": "复杂问题"}],
+                target_model="gemini-4-hydrogen-low", thinking_level="xhigh",
+            )]
+
+        assert any(item.get("content") == "答案" for item in results)
+        thinking = generate.call_args.kwargs["config"].thinking_config
+        assert thinking.thinking_level.lower() == "xhigh"
+        assert thinking.include_thoughts is True
+
+    @pytest.mark.asyncio
+    async def test_fallback_rebuilds_thinking_config_for_fallback_model(self):
+        """主模型 Hydrogen 失败切到 Argon 时，xhigh 必须按 Argon 校正为 high。"""
+        from app import gemini_client
+
+        primary_client = MagicMock()
+        fallback_client = MagicMock()
+        primary_client.aio.models.generate_content_stream = AsyncMock(
+            side_effect=RuntimeError("primary unavailable")
+        )
+        fallback_generate = AsyncMock(
+            return_value=_async_iter([self._make_chunk("保底答案")])
+        )
+        fallback_client.aio.models.generate_content_stream = fallback_generate
+        with patch.object(gemini_client, "client", primary_client), \
+             patch.object(gemini_client, "fallback_client", fallback_client), \
+             patch.object(gemini_client, "_select_fallback_model", return_value="gemini-4-argon-high"), \
+             patch.object(gemini_client, "_is_circuit_open_safe", AsyncMock(return_value=False)), \
+             patch.object(gemini_client, "_open_circuit_safe", AsyncMock()), \
+             patch.object(gemini_client, "ENABLE_THINKING", True):
+            results = [item async for item in gemini_client.call_gemini_stream(
+                messages=[{"role": "user", "content": "复杂问题"}],
+                target_model="gemini-4-hydrogen-low", thinking_level="xhigh",
+            )]
+
+        assert any(item.get("content") == "保底答案" for item in results)
+        thinking = fallback_generate.call_args.kwargs["config"].thinking_config
+        assert thinking.thinking_level.lower() == "high"
 
     def _make_chunk(self, text, is_thought=False, usage=None, finish_reason=None):
         """构造模拟的 Gemini chunk"""
@@ -1153,3 +1300,59 @@ def test_safe_error_summary_sanitizes_known_reason_and_bounds_length():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])
+@pytest.mark.asyncio
+async def test_gemini_image_tool_preserves_signature_and_continues(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from google.genai import types
+    import app.gemini_client as client_module
+    import app.image_gen as image_gen
+
+    tool_part = types.Part(function_call=types.FunctionCall(id="image-call-1", name="generate_image", args={"prompt": "red apple", "number_of_images": 1}), thought_signature=b"opaque-signature")
+    first = SimpleNamespace(candidates=[SimpleNamespace(content=types.Content(role="model", parts=[tool_part]), grounding_metadata=None, finish_reason=None)], usage_metadata=None)
+    second = SimpleNamespace(candidates=[SimpleNamespace(content=types.Content(role="model", parts=[types.Part(text="图片已完成")]), grounding_metadata=None, finish_reason=None)], usage_metadata=None)
+
+    async def events(chunk):
+        yield chunk
+
+    requests = []
+
+    async def stream(**kwargs):
+        requests.append(kwargs)
+        return events(first if len(requests) == 1 else second)
+
+    monkeypatch.setattr(client_module, "client", SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=stream))))
+    monkeypatch.setattr(client_module, "fallback_client", None)
+    generate = AsyncMock(return_value=[b"final-image"])
+    monkeypatch.setattr(image_gen, "generate_image", generate)
+    result = [chunk async for chunk in client_module.call_gemini_stream([{"role": "user", "content": "画一个苹果"}], target_model="gemini-4-argon", enable_image_tools=True)]
+    assert [chunk["generated_images"] for chunk in result if "generated_images" in chunk] == [[b"final-image"]]
+    assert "图片已完成" == "".join(chunk.get("content", "") for chunk in result)
+    assert len(requests) == 2
+    model_turn = requests[1]["contents"][-2]
+    assert model_turn.parts[0].thought_signature == b"opaque-signature"
+    assert requests[1]["contents"][-1].parts[0].function_response.name == "generate_image"
+    assert requests[1]["contents"][-1].parts[0].function_response.response["ok"] is True
+    generate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_gemini_no_tool_mode_does_not_execute_image_calls(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import app.gemini_client as client_module
+    import app.image_gen as image_gen
+    from google.genai import types
+
+    async def stream(**kwargs):
+        assert not any(getattr(tool, "function_declarations", None) for tool in kwargs["config"].tools or [])
+        async def chunks():
+            yield SimpleNamespace(candidates=[SimpleNamespace(content=types.Content(role="model", parts=[types.Part(text="hello")]), grounding_metadata=None, finish_reason=None)], usage_metadata=None)
+        return chunks()
+    monkeypatch.setattr(client_module, "client", SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=stream))))
+    monkeypatch.setattr(client_module, "fallback_client", None)
+    generate = AsyncMock()
+    monkeypatch.setattr(image_gen, "generate_image", generate)
+    result = [chunk async for chunk in client_module.call_gemini_stream([{"role": "user", "content": "hi"}], enable_image_tools=False)]
+    assert "hello" == "".join(chunk.get("content", "") for chunk in result)
+    generate.assert_not_called()
