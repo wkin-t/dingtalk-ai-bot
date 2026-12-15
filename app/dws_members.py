@@ -24,7 +24,8 @@ def parse_members(payload):
         name = row.get("memberGroupNick") or row.get("memberNick") or row.get("nick") or row.get("name") or row.get("memberEmpName")
         if isinstance(uid, str) and uid and isinstance(name, str) and name:
             members[uid] = {"id": uid, "name": name}
-    return list(members.values()), data.get("complete") is True
+    # 按成员唯一 ID 稳定排序，避免钉钉接口返回顺序抖动破坏 system prompt 前缀缓存
+    return sorted(members.values(), key=lambda member: member["id"]), data.get("complete") is True
 
 
 def members_prompt(members, complete):

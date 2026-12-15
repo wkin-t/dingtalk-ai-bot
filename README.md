@@ -34,11 +34,11 @@ LiteLLM 已完全移除，所有 OpenAI 兼容路径统一走官方 `openai` SDK
 
 容器名表示接入的**模型家族**，`AI_BACKEND` 表示使用的**协议**。Claude 容器走 OpenAI 兼容中转站的 Responses API，不经过 OpenRouter。该容器 2026-08-25 前名为 `openrouter`，改名是为了消除这个误解。
 
-生产模型分工（2026-11-13 已核对，来自各 `.env*` 的显式覆盖）：
+生产模型分工（2026-11-13 已核对，Gemini 于 2026-11-23 更新，来自各 `.env*` 的显式覆盖）：
 
 | 机器人 | `MODEL_ROUTER` / `MODEL_LITE` | `MODEL_FAST` | `MODEL_PRO` |
 |---|---|---|---|
-| Gemini | `gemini-4-hydrogen-low` | `gemini-4-argon-high` | `gemini-4-carbon-high` |
+| Gemini | `gemini-4-hydrogen` | `gemini-4-neon` | `gemini-4-carbon` |
 | GPT | `gpt-6-luna` | `gpt-6.1-terra` | `gpt-6.1-sol` |
 | Claude | `claude-sonnet-5-5-low` | `claude-sonnet-5-5-low` | `claude-opus-5-5-low` |
 
@@ -61,7 +61,7 @@ LiteLLM 已完全移除，所有 OpenAI 兼容路径统一走官方 `openai` SDK
 
 | 当前模型 / 通道 | 支持的深度 | 能否完全关闭思考 |
 |---|---|---|
-| Gemini 4 Hydrogen | `low / medium / high / xhigh` | 不支持，最低 `low` |
+| Gemini 4 Hydrogen / Neon | `low / medium / high / xhigh` | 不支持，最低 `low` |
 | Gemini 4 Argon / Carbon | `low / medium / high` | 不支持，最低 `low` |
 | Claude Sonnet / Opus 5.5，中转 Responses | `low / medium / high / xhigh / max` | 不支持完全关闭 |
 | GPT-6 Luna、GPT-6 Sol、GPT-6.1 Terra，中转 Responses | `none / low / medium / high / xhigh / max` | 支持请求 `none` |
@@ -312,7 +312,7 @@ python main.py                     # 默认端口 35000
 
 历史图片与历史文档使用独立预算：`DWS_MAX_QUOTE_IMAGES` 只约束引用图与历史图的总数；历史文档每轮最多读取 2 份，显式引用另有最多 2 份文档预算。图片名额用完不会阻止读取文档，文档也不会占用图片名额。
 
-引用合并转发的聊天记录时，会展开 dws 返回的 `forwardMessages` 子消息，保留原发送人、时间和正文；兼容投影 `forwarded` 与事件字段 `forward_messages`，同一记录只选一种结构避免重复。每份合并记录最多展开 3 层、30 条子消息、12000 字符，超过时明确标注截断；在历史窗口中仍计作外层的一条消息，`/clear` 也按外层时间过滤。内部图片、文档沿用现有媒体预算，图片使用子消息自身的定位信息；dws 未返回内部正文或图片定位时会标记不可读取，不补旧库、不猜测内容。
+引用合并转发的聊天记录时，会展开 dws 返回的 `forwardMessages` 子消息，保留原发送人、时间和正文；兼容投影 `forwarded` 与事件字段 `forward_messages`，同一记录只选一种结构避免重复。每份合并记录最多展开 3 层、30 条子消息、12000 字符，超过时明确标注截断；在历史窗口中仍计作外层的一条消息，`/clear` 也按外层时间过滤。内部图片、文档沿用现有媒体预算。图片资源与来源定位取自子消息；转发图片的下载授权使用当前 dws 已验证可读、且包含该资源的合并转发容器，与子消息的来源定位分开，不使用引用它的当前回复作为授权消息。子资源定位或可验证容器缺失时标记不可读取，不补旧库、不猜测内容、不新增跨群查询。这与 [dws v1.0.67 的转发媒体处理](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/v1.0.67/internal/helpers/deap_agent_media.go#L63-L66) 保持一致。
 
 公网文件下载逐跳校验目标地址；跨 origin（协议、主机或端口变化）会移除自定义鉴权头，HTTPS 不允许降级到 HTTP。下载失败只提供固定错误摘要，不把临时签名 URL、响应正文或底层异常交给模型。
 
@@ -365,7 +365,7 @@ GPT 使用 Responses 原生函数调用并调用 Images API；当前中转的 Re
 
 三个助手共享每群每日 **2–4 个随机发言机会**，实际尝试至少相隔 90 分钟，使用各自 Soul 和当前 dws 可见上下文接话、发散。真人刚发言时也可以接话，不设置安静期。每次投递前必须重新确认最近 24 小时有真人原始消息；机器人、系统消息、撤回消息、未知身份和转发子消息的时间均不能刷新这个窗口。模型上下文仍尊重本 bot 的 `/clear` 和 `MAX_HISTORY_LENGTH`；活跃门槛单独读取当前 dws，不受清空起点影响。
 
-主动发言先在后台完整生成：只有模型明确正常完成、正文非空且无错误/工具内容时才投递一张终态卡片，不先发“思考中”，也不在群里发送模型错误。模型失败、下班、午休、真人活动过期、企业或名单不确定、协调存储故障都会静默跳过，不补发。主动路径不联网搜索、不生图、不发文件、不 @ 人或机器人，也不读取旧对话库或下载历史媒体。
+主动发言先在后台完整生成：只有模型明确正常完成、正文非空且无错误/工具内容时才准备卡片。卡片在未投递状态下写入完整正文、结束流式输入并更新完成态，全部成功后再核验当前群状态并投递一次，不先发“思考中”，也不在群里发送模型错误或准备失败的空卡。模型失败、下班、午休、真人活动过期、企业或名单不确定、协调存储故障都会静默跳过，不补发。主动路径不联网搜索、不生图、不发文件、不 @ 人或机器人，也不读取旧对话库或下载历史媒体。
 
 `PROACTIVE_CHAT_ENABLED` 默认 `false`。Redis 负责三个容器的原子限频和时隙消耗，`data-dws/proactive-guard` 留存跨重启安全闩，目录必须在三个容器间共享并持久保存；Redis 数据丢失时自动暂停，防止重新计算额度造成重复发言。日历依赖 `chinesecalendar==1.12.1`，数据覆盖到 2027 年；跨入未覆盖年份时主动功能暂停，需更新经过核实的日历版本。
 

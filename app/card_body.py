@@ -51,11 +51,12 @@ _DIGEST_LENGTH = 12
 _FOOTER_LINE_RE = re.compile(
     r"^[ \t]*(?:"
     r"ref:cb1-([A-Za-z0-9_-]{22})\.([0-9a-f]{12})"
-    r"|<font color='#aaaaaa' size='2'>ref:cb1-([A-Za-z0-9_-]{22})\.([0-9a-f]{12})</font>"
+    r"|<font color='(?:#1f2329|#aaaaaa)' size='2'>ref:cb1-([A-Za-z0-9_-]{22})\.([0-9a-f]{12})</font>"
     r")[ \t]*\r?$",
     re.MULTILINE,
 )
 _REFERENCE_RE = re.compile(r"[A-Za-z0-9_-]{22}\Z")
+_CARD_PLACEHOLDER_TEXTS = frozenset({"[卡片]", "[钉钉卡片正文不可读取]"})
 
 # SET、索引和淘汰必须在同一个 Redis Lua 调用中完成。Redis 脚本本身是
 # 原子的；脚本内对可能失败的命令使用 pcall，并在索引失败时删除刚写入的
@@ -128,6 +129,54 @@ def _make_reference() -> str:
 
 def _storage_key(reference: str) -> str:
     return f"{KEY_PREFIX}{reference}"
+
+
+def _message_index_key(
+    corp_id: str,
+    conversation_id: str,
+    sender_id: str,
+    message_id: str,
+) -> str:
+    digest = hashlib.sha256(
+        f"{corp_id}\x00{conversation_id}\x00{sender_id}\x00{message_id}".encode("utf-8")
+    ).hexdigest()[:32]
+    return f"{KEY_PREFIX}msg:{digest}"
+
+
+def _is_card_placeholder_item(item: Mapping[str, Any]) -> bool:
+    """判断 dws 条目是否为卡片占位形态（钉钉接口偶发退化为 [卡片] 而丢失 footer）。"""
+    disp = str(item.get("display_text") or "").strip()
+    raw = str(item.get("raw_text") or "").strip()
+    if disp in _CARD_PLACEHOLDER_TEXTS or raw in _CARD_PLACEHOLDER_TEXTS:
+        return True
+    if not disp and not raw:
+        msg_type = str(item.get("message_type") or "").strip()
+        return bool(item.get("is_bot_like")) or msg_type in {
+            "interactiveCard",
+            "actionCard",
+            "markdownCard",
+        }
+    return False
+
+
+def _save_message_index_best_effort(
+    client: redis.Redis,
+    *,
+    corp_id: str,
+    conversation_id: str,
+    sender_id: str,
+    message_id: str,
+    reference: str,
+) -> None:
+    try:
+        client.set(
+            _message_index_key(corp_id, conversation_id, sender_id, message_id),
+            reference,
+            ex=STORAGE_TTL_SECONDS,
+            nx=True,
+        )
+    except Exception:
+        pass
 
 
 @dataclass(frozen=True)
@@ -443,7 +492,17 @@ def _confirm_sync(draft: CardBodyDraft | None, message_id: str) -> bool:
             MAX_INDEX_ENTRIES,
             KEY_PREFIX,
         )
-        return int(result) == 1
+        stored_ok = int(result) == 1
+        if stored_ok:
+            _save_message_index_best_effort(
+                client,
+                corp_id=draft.corp_id,
+                conversation_id=draft.conversation_id,
+                sender_id=draft.sender_id,
+                message_id=message_id.strip(),
+                reference=draft.reference,
+            )
+        return stored_ok
     except Exception:
         _redis_client = None
         _redis_next_retry_at = time.monotonic() + _REDIS_FAILURE_BACKOFF_SECONDS
@@ -530,30 +589,54 @@ def _restore_sync(
         return copies
     if not isinstance(conversation_id, str) or not conversation_id.strip():
         return copies
-    candidates: list[tuple[int, str, str]] = []
+    clean_corp_id = corp_id.strip()
+    clean_conversation_id = conversation_id.strip()
+    candidates: list[tuple[int, str, str | None]] = []
     references: list[str] = []
+    placeholder_candidates: list[tuple[int, str, str, str]] = []
     for index, item in enumerate(copies):
         message_id = _valid_text_field(item, "message_id")
         sender_id = _valid_text_field(item, "sender_id")
         item_cid = _valid_text_field(item, "conversation_id")
-        if not message_id or not sender_id or item_cid != conversation_id.strip():
+        if not message_id or not sender_id or item_cid != clean_conversation_id:
             continue
         footer = _extract_footer(item.get("display_text"))
         if footer is None:
             footer = _extract_footer(item.get("raw_text"))
-        if footer is None:
-            continue
-        reference, digest_prefix = footer
-        candidates.append((index, reference, digest_prefix))
-        if reference not in references:
-            references.append(reference)
-    if not references:
+        if footer is not None:
+            reference, digest_prefix = footer
+            candidates.append((index, reference, digest_prefix))
+            if reference not in references:
+                references.append(reference)
+        elif _is_card_placeholder_item(item):
+            placeholder_candidates.append(
+                (
+                    index,
+                    _message_index_key(clean_corp_id, clean_conversation_id, sender_id, message_id),
+                    sender_id,
+                    message_id,
+                )
+            )
+    if not references and not placeholder_candidates:
         return copies
     client = _get_redis_client()
     if client is None:
         return copies
     global _redis_client, _redis_next_retry_at
     try:
+        if placeholder_candidates:
+            msg_keys = [entry[1] for entry in placeholder_candidates]
+            resolved_refs = client.mget(msg_keys)
+            if isinstance(resolved_refs, (list, tuple)):
+                for (index, _msg_key, _sender_id, _message_id), raw_ref in zip(
+                    placeholder_candidates, resolved_refs
+                ):
+                    if isinstance(raw_ref, str) and _REFERENCE_RE.fullmatch(raw_ref) is not None:
+                        candidates.append((index, raw_ref, None))
+                        if raw_ref not in references:
+                            references.append(raw_ref)
+        if not references:
+            return copies
         records = _load_records(client, references)
         for index, reference, digest_prefix in candidates:
             item = copies[index]
@@ -568,8 +651,8 @@ def _restore_sync(
             if (
                 record.get("version") != _VERSION
                 or record.get("reference") != reference
-                or record.get("corp_id") != corp_id.strip()
-                or record.get("conversation_id") != conversation_id.strip()
+                or record.get("corp_id") != clean_corp_id
+                or record.get("conversation_id") != clean_conversation_id
                 or record.get("conversation_id") != item_cid
                 or record.get("sender_id") != item_sender
                 or record.get("message_id") != item_message
@@ -578,10 +661,19 @@ def _restore_sync(
                 or len(body_hash) != 64
                 or _body_size(body) > MAX_BODY_BYTES
                 or _body_sha256(body) != body_hash
-                or not body_hash.startswith(digest_prefix)
+                or (digest_prefix is not None and not body_hash.startswith(digest_prefix))
             ):
                 continue
             item["display_text"] = body
+            if digest_prefix is not None:
+                _save_message_index_best_effort(
+                    client,
+                    corp_id=clean_corp_id,
+                    conversation_id=clean_conversation_id,
+                    sender_id=item_sender,
+                    message_id=item_message,
+                    reference=reference,
+                )
     except Exception:
         _redis_client = None
         _redis_next_retry_at = time.monotonic() + _REDIS_FAILURE_BACKOFF_SECONDS

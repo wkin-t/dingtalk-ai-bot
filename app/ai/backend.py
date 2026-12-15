@@ -125,6 +125,8 @@ async def create_backend_stream(
         print(f"🔍 [全自主搜索] {target_model} 挂载原生搜索工具（模型自决是否搜索）")
     enable_search = resolved_search
 
+    cache_session_id = str(kwargs.get("cache_session_id") or "").strip()
+
     if backend == "openclaw":
         # Deprecated：OpenClaw 后端分派仅供旧部署兼容。
         from app.openclaw_client import call_openclaw_stream
@@ -139,31 +141,40 @@ async def create_backend_stream(
         )
     elif backend == "openrouter":
         from app.openrouter_client import call_openrouter_stream
+        or_kwargs: Dict[str, Any] = {
+            "target_model": target_model,
+            "thinking_level": thinking_level,
+            "enable_search": enable_search,
+            "temperature": temperature,
+            "top_p": top_p,
+            "conversation_id": kwargs.get("conversation_id", ""),
+        }
+        if cache_session_id:
+            or_kwargs["cache_session_id"] = cache_session_id
         stream = call_openrouter_stream(
             messages,
-            target_model=target_model,
-            thinking_level=thinking_level,
-            enable_search=enable_search,
-            temperature=temperature,
-            top_p=top_p,
-            conversation_id=kwargs.get("conversation_id", ""),
+            **or_kwargs,
         )
     elif backend == "openai":
         # OPENAI_API_BASE 路径改用官方 SDK，正确捕获 reasoning_details（含 signature）
         from app.openai_client import call_openai_stream
-        image_kwargs = {}
+        openai_kwargs: Dict[str, Any] = {
+            "target_model": target_model,
+            "thinking_level": thinking_level,
+            "enable_search": enable_search,
+            "search_requested": search_requested,
+            "temperature": temperature,
+            "top_p": top_p,
+            "conversation_id": kwargs.get("conversation_id", ""),
+        }
+        if cache_session_id:
+            openai_kwargs["cache_session_id"] = cache_session_id
         if cfg.ENABLE_IMAGE_TOOLS and kwargs.get("enable_image_tools", False):
-            image_kwargs = {"enable_image_tools": True, "image_tool_inputs": kwargs.get("image_tool_inputs")}
+            openai_kwargs["enable_image_tools"] = True
+            openai_kwargs["image_tool_inputs"] = kwargs.get("image_tool_inputs")
         stream = call_openai_stream(
             messages,
-            target_model=target_model,
-            thinking_level=thinking_level,
-            enable_search=enable_search,
-            search_requested=search_requested,
-            temperature=temperature,
-            top_p=top_p,
-            conversation_id=kwargs.get("conversation_id", ""),
-            **image_kwargs,
+            **openai_kwargs,
         )
     else:
         from app.gemini_client import call_gemini_stream
@@ -175,6 +186,8 @@ async def create_backend_stream(
             "temperature": temperature,
             "top_p": top_p,
         }
+        if cache_session_id:
+            gemini_kwargs["cache_session_id"] = cache_session_id
         if kwargs.get("route_slot") in {"router", "lite", "fast", "pro"}:
             gemini_kwargs["route_slot"] = kwargs["route_slot"]
         if cfg.ENABLE_IMAGE_TOOLS and kwargs.get("enable_image_tools", False):
