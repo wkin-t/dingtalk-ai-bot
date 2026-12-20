@@ -423,4 +423,4 @@ CI（GitHub Actions）在 Python 3.11 上运行编译检查和全部测试，另
 
 ## License
 
-MIT License. See `LICENSE`.
+MIT + NO CLAUDE License (MITNC-1.0). See `LICENSE`.
