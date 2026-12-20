@@ -34,7 +34,7 @@ websockets>=17.4
 # 企业微信消息加解密
 pycryptodome
 # OpenAI 官方 SDK (openai 后端)
-openai==3.66.0
+openai==3.72.0
 # OpenRouter 官方 SDK (openrouter 后端)
 openrouter==1.3.276
 # 腾讯云 COS SDK (生图存储)
